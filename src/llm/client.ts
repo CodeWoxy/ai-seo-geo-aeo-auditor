@@ -71,11 +71,12 @@ export function normalizeBaseUrl(url: string): string {
  * Create a per-audit OpenAI-compatible client.
  */
 export function makeClient(cfg: LlmConfig): OpenAI {
+  const timeoutMs = Number(process.env.LLM_TIMEOUT_MS) || 240_000;
   return new OpenAI({
     baseURL: normalizeBaseUrl(cfg.baseUrl),
     apiKey: cfg.apiKey,
-    timeout: 120_000,
-    maxRetries: 1,
+    timeout: timeoutMs,
+    maxRetries: 2,
   });
 }
 

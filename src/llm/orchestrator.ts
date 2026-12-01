@@ -229,8 +229,12 @@ export async function runAgents(input: {
   const runSpecialist = async <T extends AgentVerdict>(
     agentId: "technical" | "onpage_eeat" | "schema_geo",
     skill: ReturnType<typeof loadSkill>,
-    zodSchema: ZodType<T, ZodTypeDef, unknown>
+    zodSchema: ZodType<T, ZodTypeDef, unknown>,
+    staggerMs = 0
   ): Promise<T> => {
+    if (staggerMs > 0) {
+      await new Promise((r) => setTimeout(r, staggerMs));
+    }
     input.onEvent({ type: "agent_started", agent: agentId });
     const system = buildAgentSystemPrompt(skill);
     const user = buildAgentUserPrompt({
@@ -264,9 +268,9 @@ export async function runAgents(input: {
   };
 
   const [techResult, onpageResult, schemaResult] = await Promise.allSettled([
-    runSpecialist<AgentVerdict>("technical", techSkill, zAgentVerdict),
-    runSpecialist<AgentVerdict>("onpage_eeat", onpageSkill, zAgentVerdict),
-    runSpecialist<SchemaGeoVerdict>("schema_geo", schemaSkill, zSchemaGeoVerdict),
+    runSpecialist<AgentVerdict>("technical", techSkill, zAgentVerdict, 0),
+    runSpecialist<AgentVerdict>("onpage_eeat", onpageSkill, zAgentVerdict, 500),
+    runSpecialist<SchemaGeoVerdict>("schema_geo", schemaSkill, zSchemaGeoVerdict, 1000),
   ]);
 
   if (input.shouldAbort()) {
@@ -315,11 +319,42 @@ export async function runAgents(input: {
   input.onEvent({ type: "agent_started", agent: "remediation_synthesizer" });
 
   let report: FinalReport;
+  const preservedAssets: GeneratedAssets = agentOutputs.schema_geo
+    ?.generatedAssets ?? {
+    llmsTxtDraft: null,
+    robotsTxtSnippet: null,
+    recommendedJsonLd: null,
+  };
+
   try {
     const synthSystem = buildAgentSystemPrompt(synthSkill);
+    // Avoid forcing Agent 4 to echo large generatedAssets verbatim (preserved directly below)
+    const compactAgentOutputs = {
+      ...agentOutputs,
+      ...(agentOutputs.schema_geo
+        ? {
+            schema_geo: {
+              agent: agentOutputs.schema_geo.agent,
+              score: agentOutputs.schema_geo.score,
+              issues: agentOutputs.schema_geo.issues,
+              generatedAssets: {
+                llmsTxtDraft: preservedAssets.llmsTxtDraft
+                  ? "[preserved verbatim]"
+                  : null,
+                robotsTxtSnippet: preservedAssets.robotsTxtSnippet
+                  ? "[preserved verbatim]"
+                  : null,
+                recommendedJsonLd: preservedAssets.recommendedJsonLd
+                  ? `[${preservedAssets.recommendedJsonLd.length} blocks preserved verbatim]`
+                  : null,
+              },
+            },
+          }
+        : {}),
+    };
     const synthUser = JSON.stringify({
       origin: input.telemetry.origin,
-      agentOutputs,
+      agentOutputs: compactAgentOutputs,
       warnings,
     });
 
@@ -337,6 +372,7 @@ export async function runAgents(input: {
     for (const w of synthRes.warnings) warnings.push(`[remediation_synthesizer] ${w}`);
     report = {
       ...synthRes.value,
+      generatedAssets: preservedAssets,
       warnings: [...new Set([...warnings, ...(synthRes.value.warnings ?? [])])],
     };
 

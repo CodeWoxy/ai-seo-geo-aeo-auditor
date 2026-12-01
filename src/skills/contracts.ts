@@ -104,15 +104,36 @@ export const zIssueCategory = z.enum([
   "Schema & GEO",
 ]);
 
+const ALLOWED_FIX_LANGS = new Set(["html", "json", "text", "nginx", "ts"]);
+
+function normalizeCodeLanguage(
+  raw: unknown
+): "html" | "json" | "text" | "nginx" | "ts" {
+  const s = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+  if (ALLOWED_FIX_LANGS.has(s)) {
+    return s as "html" | "json" | "text" | "nginx" | "ts";
+  }
+  if (s === "js" || s === "javascript" || s === "tsx" || s === "typescript") {
+    return "ts";
+  }
+  return "text";
+}
+
 export const zCodeFix = z
   .object({
-    language: z.enum(["html", "json", "text", "nginx", "ts"]),
-    filenameHint: z.string().min(1),
-    snippet: z.string().min(1),
+    language: z.unknown().transform(normalizeCodeLanguage),
+    filenameHint: z
+      .string()
+      .optional()
+      .transform((v) => (v && v.trim() ? v.trim() : "fix")),
+    snippet: z.string(),
   })
   .nullable()
   .optional()
-  .transform((val): CodeFix => val ?? null);
+  .transform((val): CodeFix => {
+    if (!val || !val.snippet.trim()) return null;
+    return val;
+  });
 
 export const zIssueDraft = z.object({
   id: z.string().min(1),
@@ -135,7 +156,15 @@ export const zAgentVerdict = z.object({
 export const zRecommendedJsonLd = z.object({
   pageUrl: z.string().min(1),
   schemaType: z.string().min(1),
-  jsonLd: z.string().min(1),
+  jsonLd: z.union([
+    z.string().min(1),
+    z
+      .record(z.unknown())
+      .transform((obj) => JSON.stringify(obj, null, 2)),
+    z
+      .array(z.unknown())
+      .transform((arr) => JSON.stringify(arr, null, 2)),
+  ]),
 });
 
 export const zGeneratedAssets = z
@@ -165,11 +194,15 @@ export const zSchemaGeoVerdict = zAgentVerdict.extend({
 export const zQuickWin = z.object({
   title: z.string().min(1),
   expectedGain: z.string().min(1),
-  effort: z.enum(["minutes", "hours"]),
+  effort: z
+    .string()
+    .transform((v): "minutes" | "hours" =>
+      v.toLowerCase().includes("min") ? "minutes" : "hours"
+    ),
   fixSummary: z.string().min(1),
 });
 
-export const zFinalReport = z.object({
+const zFinalReportInner = z.object({
   executiveSummary: z.string().min(1),
   overallScore: z.coerce.number().min(0).max(100),
   categoryScores: z.object({
@@ -183,3 +216,15 @@ export const zFinalReport = z.object({
   generatedAssets: zGeneratedAssets,
   warnings: z.array(z.string()).default([]),
 });
+
+export const zFinalReport = z.preprocess((val) => {
+  if (
+    val &&
+    typeof val === "object" &&
+    "report" in val &&
+    !("overallScore" in val)
+  ) {
+    return (val as { report: unknown }).report;
+  }
+  return val;
+}, zFinalReportInner);
