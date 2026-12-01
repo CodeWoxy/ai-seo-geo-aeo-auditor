@@ -10,7 +10,7 @@ Use this skill whenever the user wants to audit a public website for search engi
 ## Prerequisites
 
 1. Ensure the **AI SEO & GEO/AEO Auditor** web app is reachable (hosted default `https://seo.codewoxy.com`, or self-hosted/local `http://127.0.0.1:3000`, configurable via `SEO_AUDITOR_URL`).
-2. Either configure the `seo-auditor` MCP server (`mcp/server.mjs` / `@codewoxy/seo-auditor-mcp`) in your agent client, or call its HTTP API directly.
+2. Either configure the `seo-auditor` MCP server (`npx -y @codewoxy/seo-auditor-mcp`, or `node mcp/server.mjs` locally) in your agent client, or call its HTTP API directly.
 
 ---
 
@@ -37,11 +37,13 @@ If `run_seo_audit` returns `status: "running"` after 180 s, poll `get_audit_repo
 
 ### Step 3 — Interpret Results & Prioritize Fixes
 
-The report scores four weighted categories (`0–100`):
-- **Technical (`30%`)**: crawl access, status codes, redirects, canonicals, headers, Core Web Vitals estimates
-- **On-Page (`25%`)**: duplicate titles/descriptions, heading skips, viewport, `lang`, image `alt` coverage
-- **Content & E-E-A-T (`20%`)**: word counts, orphan pages, anchor quality, trust signals
-- **Schema & GEO (`25%`)**: JSON-LD validity/contradictions, AI bot access (`GPTBot`, `ClaudeBot`, `PerplexityBot`, `OAI-SearchBot`), `llms.txt` readiness
+The report anchors scores to a reproducible deterministic baseline across four weighted categories (`0–100`) and includes `report.executionMeta` (`modelUsed`, `synthesisMode`, `agentStatuses`, `totalTokens`, `durationMs`):
+- **Technical (`30%`)**: RFC 9309 `robots.txt` access, HTTP→HTTPS permanent redirects, status codes, redirect chains, canonicals, headers, Core Web Vitals estimates
+- **On-Page (`25%`)**: **Raw HTML vs Rendered DOM** parity (title, meta description, canonical, robots, `og:image`, Twitter tags, H1, `lang`, viewport), duplicate titles/descriptions, heading skips, image `alt` coverage
+- **Content & E-E-A-T (`20%`)**: word counts (raw & rendered), orphan pages, anchor quality, trust signals
+- **Schema & GEO (`25%`)**: JSON-LD validity/raw-HTML presence/DOM contradictions, AI bot access (`GPTBot`, `ClaudeBot`, `PerplexityBot`, `OAI-SearchBot`, `Claude-SearchBot`, `Google-Extended`), `llms.txt` readiness
+
+If you need per-page **Raw HTML vs Rendered DOM** values, call `get_audit_report({ auditId, includePages: true })` and compare `pages[].rawHtml` with the rendered page fields.
 
 Prioritize findings in this order:
 1. `critical` and `high` severity issues in `report.issues`
