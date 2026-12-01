@@ -1,0 +1,13 @@
+node_modules
+.next
+data
+.env
+.env.*
+.git
+.freebuff
+plans
+*.log
+*.tsbuildinfo
+*.md
+!README.md
+!skills/**

@@ -1,0 +1,24 @@
+# Base image matches pinned playwright version in package.json (1.49.1)
+# Includes Chromium and all required system libraries.
+FROM mcr.microsoft.com/playwright:v1.49.1-noble
+
+WORKDIR /app
+ENV NEXT_TELEMETRY_DISABLED=1
+
+# 1) Install dependencies (including devDependencies required for next build)
+COPY package.json package-lock.json ./
+RUN npm ci
+
+# 2) Copy source & build production Next.js app
+COPY . .
+RUN mkdir -p /app/data && npm run build
+
+# 3) Prune devDependencies for a leaner runtime layer
+RUN npm prune --omit=dev
+
+ENV NODE_ENV=production
+ENV PORT=3000
+ENV DATABASE_PATH=/app/data/seo-auditor.db
+EXPOSE 3000
+
+CMD ["npm", "run", "start"]

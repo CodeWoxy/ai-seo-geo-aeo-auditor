@@ -1,0 +1,39 @@
+# Note: Rotating ENCRYPTION_SECRET invalidates previously stored provider API keys
+# in SQLite (users will need to re-enter keys in Settings).
+# Generate a strong secret with: openssl rand -base64 48
+
+services:
+  seo-auditor:
+    build: .
+    container_name: seo-auditor
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      - NODE_ENV=production
+      - PORT=3000
+      - DATABASE_PATH=/app/data/seo-auditor.db
+      - ENCRYPTION_SECRET=${ENCRYPTION_SECRET:?set a long random 32+ char secret in .env}
+      - NEXT_PUBLIC_SITE_URL=${NEXT_PUBLIC_SITE_URL:-http://127.0.0.1:3000}
+      - DEFAULT_LLM_BASE_URL=${DEFAULT_LLM_BASE_URL:-}
+      - DEFAULT_LLM_API_KEY=${DEFAULT_LLM_API_KEY:-}
+      - DEFAULT_LLM_MODEL_ID=${DEFAULT_LLM_MODEL_ID:-}
+      - DEFAULT_LLM_REASONING_EFFORT=${DEFAULT_LLM_REASONING_EFFORT:-medium}
+    volumes:
+      - seo_auditor_data:/app/data
+    shm_size: "1gb"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:3000/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+volumes:
+  seo_auditor_data:
