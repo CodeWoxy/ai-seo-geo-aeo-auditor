@@ -5,9 +5,9 @@ FROM mcr.microsoft.com/playwright:v1.49.1-noble
 WORKDIR /app
 ENV NEXT_TELEMETRY_DISABLED=1
 
-# 1) Install dependencies (including devDependencies required for next build)
+# 1) Install all dependencies (force --include=dev so build tools install even if Coolify sets NODE_ENV=production)
 COPY package.json package-lock.json ./
-RUN npm ci
+RUN npm ci --include=dev
 
 # 2) Copy source & build production Next.js app
 COPY . .
