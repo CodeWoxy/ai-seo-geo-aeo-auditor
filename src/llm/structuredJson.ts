@@ -32,6 +32,16 @@ export class JsonValidationError extends Error {
   }
 }
 
+export class AgentTimeoutError extends Error {
+  readonly elapsedMs: number;
+
+  constructor(message: string, elapsedMs: number) {
+    super(message);
+    this.name = "AgentTimeoutError";
+    this.elapsedMs = elapsedMs;
+  }
+}
+
 // ─── JSON Extractor ────────────────────────────────────────────────────────────
 
 /**
@@ -111,6 +121,21 @@ function tryParseAndValidate<T>(
 
 // ─── Main Pipeline ─────────────────────────────────────────────────────────────
 
+function isRetryableTimeoutOrTransient(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  const status = (err as { status?: number }).status;
+  if (status === 429 || (typeof status === "number" && status >= 500)) return true;
+  const msg = err.message.toLowerCase();
+  return (
+    err.name === "AbortError" ||
+    err.name === "APIConnectionTimeoutError" ||
+    msg.includes("timed out") ||
+    msg.includes("timeout") ||
+    msg.includes("aborted") ||
+    msg.includes("econnreset")
+  );
+}
+
 export async function generateJson<T>(opts: {
   client: OpenAI;
   cfg: LlmConfig;
@@ -121,18 +146,104 @@ export async function generateJson<T>(opts: {
   onToolCall?: (name: string, args: unknown) => Promise<unknown>;
   toolBudget?: { maxRounds: number; maxCalls: number };
   repairAttempts?: number;
+  deadlineMs?: number;
   shouldAbort?: () => boolean;
+  onStatus?: (message: string) => void;
   onUsage?: (u: LlmUsage) => void;
 }): Promise<{ value: T; warnings: string[]; usage: LlmUsage }> {
   const maxRounds = opts.toolBudget?.maxRounds ?? 3;
   const maxCalls = opts.toolBudget?.maxCalls ?? 6;
   const repairAttempts = opts.repairAttempts ?? 1;
   const warnings: string[] = [];
+  const startTime = Date.now();
+  const deadlineMs = opts.deadlineMs ?? 180_000;
+  const deadlineAt = startTime + deadlineMs;
+
+  const checkDeadlineOrAbort = () => {
+    if (opts.shouldAbort?.()) {
+      throw new Error("Audit aborted");
+    }
+    const elapsed = Date.now() - startTime;
+    if (Date.now() >= deadlineAt) {
+      throw new AgentTimeoutError(
+        `Timed out after ${Math.round(deadlineMs / 1000)}s deadline`,
+        elapsed
+      );
+    }
+  };
 
   let totalUsage: LlmUsage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
   const recordUsage = (u: LlmUsage) => {
     totalUsage = addUsage(totalUsage, u);
     opts.onUsage?.(u);
+  };
+
+  let timedOutRetriesUsed = 0;
+
+  const invokeChat = async (
+    params: Parameters<typeof callChatCompletion>[2]
+  ) => {
+    while (true) {
+      checkDeadlineOrAbort();
+      const remainingMs = Math.max(1_000, deadlineAt - Date.now());
+      // Cap single attempt so we still have room for a 1-time retry on stall if > 25s left
+      const perAttemptCapMs =
+        timedOutRetriesUsed === 0 && remainingMs > 45_000
+          ? Math.max(45_000, Math.floor(remainingMs * 0.7))
+          : remainingMs;
+
+      const attemptCtrl = new AbortController();
+      let timedOutByDeadline = false;
+      const attemptTimer = setTimeout(() => {
+        timedOutByDeadline = Date.now() >= deadlineAt;
+        attemptCtrl.abort();
+      }, perAttemptCapMs);
+
+      const abortPoll = opts.shouldAbort
+        ? setInterval(() => {
+            if (opts.shouldAbort?.()) {
+              attemptCtrl.abort();
+            }
+          }, 500)
+        : null;
+
+      try {
+        return await callChatCompletion(opts.client, opts.cfg, params, {
+          signal: attemptCtrl.signal,
+        });
+      } catch (err: unknown) {
+        if (opts.shouldAbort?.()) {
+          throw new Error("Audit aborted");
+        }
+        if (timedOutByDeadline || Date.now() >= deadlineAt) {
+          throw new AgentTimeoutError(
+            `Timed out after ${Math.round(deadlineMs / 1000)}s deadline`,
+            Date.now() - startTime
+          );
+        }
+        const remainingAfter = deadlineAt - Date.now();
+        if (
+          timedOutRetriesUsed < 1 &&
+          remainingAfter > 20_000 &&
+          isRetryableTimeoutOrTransient(err)
+        ) {
+          timedOutRetriesUsed++;
+          opts.onStatus?.("LLM call timed out/stalled; retrying once with backoff (1.5s)...");
+          await new Promise((r) => setTimeout(r, 1_500));
+          continue;
+        }
+        if (isRetryableTimeoutOrTransient(err)) {
+          throw new AgentTimeoutError(
+            err instanceof Error ? err.message : "LLM request timed out",
+            Date.now() - startTime
+          );
+        }
+        throw err;
+      } finally {
+        clearTimeout(attemptTimer);
+        if (abortPoll) clearInterval(abortPoll);
+      }
+    }
   };
 
   const messages: ChatCompletionMessageParam[] = [
@@ -148,13 +259,11 @@ export async function generateJson<T>(opts: {
 
   // ── Tool-call loop ──────────────────────────────────────────────────────────
   while (true) {
-    if (opts.shouldAbort?.()) {
-      throw new Error("Audit aborted");
-    }
+    checkDeadlineOrAbort();
 
     const allowToolsThisTurn = hasTools && round < maxRounds && callsUsed < maxCalls;
 
-    const { completion, usage } = await callChatCompletion(opts.client, opts.cfg, {
+    const { completion, usage } = await invokeChat({
       messages,
       response_format: { type: "json_object" },
       temperature: 0.2,
@@ -174,9 +283,7 @@ export async function generateJson<T>(opts: {
       });
 
       for (const tc of toolCalls) {
-        if (opts.shouldAbort?.()) {
-          throw new Error("Audit aborted");
-        }
+        checkDeadlineOrAbort();
 
         if (callsUsed >= maxCalls) {
           messages.push({
@@ -213,7 +320,7 @@ export async function generateJson<T>(opts: {
             "Tool budget exhausted; produce the final JSON now from existing evidence.",
         });
         // One final turn without tools
-        const finalTurn = await callChatCompletion(opts.client, opts.cfg, {
+        const finalTurn = await invokeChat({
           messages,
           response_format: { type: "json_object" },
           temperature: 0.2,
@@ -230,15 +337,17 @@ export async function generateJson<T>(opts: {
     break;
   }
 
-  // ── Validate + 1-attempt Repair ─────────────────────────────────────────────
+  // ── Validate + bounded Repair ───────────────────────────────────────────────
   let validation = tryParseAndValidate(finalRaw, opts.zodSchema);
   if (validation.ok) {
     return { value: validation.data, warnings, usage: totalUsage };
   }
 
   for (let attempt = 0; attempt < repairAttempts; attempt++) {
-    if (opts.shouldAbort?.()) {
-      throw new Error("Audit aborted");
+    checkDeadlineOrAbort();
+    if (deadlineAt - Date.now() < 15_000) {
+      warnings.push("Skipped JSON validation repair near agent deadline.");
+      break;
     }
 
     messages.push({ role: "assistant", content: finalRaw });
@@ -247,7 +356,7 @@ export async function generateJson<T>(opts: {
       content: `Your JSON failed validation:\n${validation.issues.join("\n")}\nReturn the corrected complete JSON object only.`,
     });
 
-    const repairTurn = await callChatCompletion(opts.client, opts.cfg, {
+    const repairTurn = await invokeChat({
       messages,
       response_format: { type: "json_object" },
       temperature: 0.2,

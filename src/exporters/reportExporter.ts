@@ -6,6 +6,7 @@
 
 import type { AuditDetail } from "@/db";
 import type { FinalReport, IssueDraft, Severity } from "@/skills/contracts";
+import type { RawHtmlSnapshot } from "@/tools/inspectRawHtml";
 
 export type ExportFormat = "markdown" | "json" | "html";
 
@@ -93,6 +94,7 @@ function getReport(audit: AuditDetail): FinalReport {
       recommendedJsonLd: null,
     },
     warnings: Array.isArray(raw.warnings) ? raw.warnings : [],
+    ...(raw.executionMeta ? { executionMeta: raw.executionMeta } : {}),
   };
 }
 
@@ -104,6 +106,17 @@ type TelemetryPageLike = {
   wordCount?: number;
   inboundInternalLinks?: number;
   clickDepth?: number;
+  title?: string | null;
+  description?: string | null;
+  canonical?: string | null;
+  robotsMeta?: string | null;
+  lang?: string | null;
+  viewport?: string | null;
+  ogTags?: Record<string, string>;
+  twitterTags?: Record<string, string>;
+  headings?: { level: number; text: string }[];
+  jsonLdBlocks?: unknown[];
+  rawHtml?: RawHtmlSnapshot;
 };
 
 function getPages(audit: AuditDetail): TelemetryPageLike[] {
@@ -111,22 +124,51 @@ function getPages(audit: AuditDetail): TelemetryPageLike[] {
   return Array.isArray(tel?.pages) ? tel.pages : [];
 }
 
+function formatExecutionHeaderLines(audit: AuditDetail, report: FinalReport): {
+  summaryLine: string;
+  agentSummary: string | null;
+} {
+  const durationSec =
+    audit.durationMs !== null ? (audit.durationMs / 1000).toFixed(1) : "—";
+  const auditDate = audit.completedAt ?? audit.createdAt;
+  const model = report.executionMeta?.modelUsed ?? audit.modelUsed ?? "deterministic-only";
+  const tokens = report.executionMeta?.totalTokens ?? audit.totalTokens ?? 0;
+  const synth =
+    report.executionMeta?.synthesisMode === "deterministic_fallback"
+      ? report.executionMeta.synthesisReason || "deterministic synthesis — LLM synthesis fallback"
+      : report.executionMeta?.synthesisMode === "deterministic_only"
+        ? "deterministic synthesis (rules only)"
+        : report.executionMeta?.synthesisMode === "llm"
+          ? "LLM synthesis"
+          : audit.modelUsed
+            ? "LLM synthesis"
+            : "deterministic synthesis (rules only)";
+
+  const summaryLine = `Audited ${auditDate} · ${audit.pagesCrawled} pages · model ${model} · tokens ${tokens} · duration ${durationSec}s · synthesis: ${synth}`;
+
+  const statuses = report.executionMeta?.agentStatuses;
+  if (!statuses) return { summaryLine, agentSummary: null };
+  const agentSummary = Object.entries(statuses)
+    .map(([name, info]) => `${name}=${info.status} (${(info.elapsedMs / 1000).toFixed(1)}s, ${info.issueCount} issues)`)
+    .join(" · ");
+  return { summaryLine, agentSummary };
+}
+
 // ─── Markdown Renderer ─────────────────────────────────────────────────────────
 
 function renderMarkdown(audit: AuditDetail): string {
   const report = getReport(audit);
   const issues = sortIssues(report.issues);
+  const pages = getPages(audit);
   const overall = audit.overallScore ?? report.overallScore;
   const cats = report.categoryScores;
-  const durationSec =
-    audit.durationMs !== null ? (audit.durationMs / 1000).toFixed(1) : "—";
-  const auditDate = audit.completedAt ?? audit.createdAt;
-  const model = audit.modelUsed ?? "deterministic-only";
+  const exec = formatExecutionHeaderLines(audit, report);
 
   const lines: string[] = [
     `# SEO / GEO Audit — ${audit.domain}`,
     "",
-    `> Audited ${auditDate} · ${audit.pagesCrawled} pages · model ${model} · duration ${durationSec}s`,
+    `> ${exec.summaryLine}`,
+    ...(exec.agentSummary ? [`> Agents: ${exec.agentSummary}`] : []),
     "",
     `**Overall score: ${overall}/100** — ${scoreBandLabel(overall)}`,
     "",
@@ -205,6 +247,30 @@ function renderMarkdown(audit: AuditDetail): string {
           "```"
         );
       }
+    }
+  }
+
+  if (pages.length > 0) {
+    lines.push("", `## Raw HTML vs Rendered DOM (${pages.length} pages)`);
+    for (const p of pages) {
+      const r = p.rawHtml;
+      const pageUrl = p.finalUrl || p.url || "";
+      const domH1s = (p.headings ?? []).filter((h) => h.level === 1);
+      lines.push(
+        "",
+        `### ${pageUrl}`,
+        "| Field | Raw HTML | Rendered DOM |",
+        "| --- | --- | --- |",
+        `| Title | ${escapeMdCell(r?.title ?? "—")} | ${escapeMdCell(p.title ?? "—")} |`,
+        `| Meta description | ${escapeMdCell(r?.description ?? "—")} | ${escapeMdCell(p.description ?? "—")} |`,
+        `| Canonical | ${escapeMdCell(r?.canonical ?? "—")} | ${escapeMdCell(p.canonical ?? "—")} |`,
+        `| Robots meta | ${escapeMdCell(r?.robotsMeta ?? "—")} | ${escapeMdCell(p.robotsMeta ?? "—")} |`,
+        `| og:image | ${escapeMdCell(r?.ogTags?.["og:image"] ?? "missing")} | ${escapeMdCell(p.ogTags?.["og:image"] ?? "missing")} |`,
+        `| Twitter tags | ${Object.keys(r?.twitterTags ?? {}).length} | ${Object.keys(p.twitterTags ?? {}).length} |`,
+        `| H1 | ${r ? `${r.h1Count} (${escapeMdCell(r.h1Texts[0] ?? "—")})` : "—"} | ${domH1s.length} (${escapeMdCell(domH1s[0]?.text ?? "—")}) |`,
+        `| JSON-LD | ${r ? `${r.jsonLdCount} (${r.jsonLdErrors.length === 0 ? "valid" : "invalid"})` : "—"} | ${p.jsonLdBlocks?.length ?? 0} |`,
+        `| Lang / Viewport | ${escapeMdCell(r?.lang ?? "missing")} / ${r?.viewport ? "present" : "missing"} | ${escapeMdCell(p.lang ?? "missing")} / ${p.viewport ? "present" : "missing"} |`
+      );
     }
   }
 
@@ -356,6 +422,29 @@ function renderHtml(audit: AuditDetail): string {
         .join("\n")}
     </tbody>
   </table>
+  <h3>Raw HTML vs Rendered DOM</h3>
+  ${pages
+    .map((p) => {
+      const r = p.rawHtml;
+      const pageUrl = p.finalUrl || p.url || "";
+      const domH1s = (p.headings ?? []).filter((h) => h.level === 1);
+      return `<h4>${escapeHtml(pageUrl)}</h4>
+      <table class="data-table">
+        <thead><tr><th>Field</th><th>Raw HTML</th><th>Rendered DOM</th></tr></thead>
+        <tbody>
+          <tr><td>Title</td><td>${escapeHtml(r?.title ?? "—")}</td><td>${escapeHtml(p.title ?? "—")}</td></tr>
+          <tr><td>Meta description</td><td>${escapeHtml(r?.description ?? "—")}</td><td>${escapeHtml(p.description ?? "—")}</td></tr>
+          <tr><td>Canonical</td><td class="mono">${escapeHtml(r?.canonical ?? "—")}</td><td class="mono">${escapeHtml(p.canonical ?? "—")}</td></tr>
+          <tr><td>Robots meta</td><td>${escapeHtml(r?.robotsMeta ?? "—")}</td><td>${escapeHtml(p.robotsMeta ?? "—")}</td></tr>
+          <tr><td>og:image</td><td class="mono">${escapeHtml(r?.ogTags?.["og:image"] ?? "missing")}</td><td class="mono">${escapeHtml(p.ogTags?.["og:image"] ?? "missing")}</td></tr>
+          <tr><td>Twitter tags</td><td>${escapeHtml(Object.keys(r?.twitterTags ?? {}).length)}</td><td>${escapeHtml(Object.keys(p.twitterTags ?? {}).length)}</td></tr>
+          <tr><td>H1</td><td>${escapeHtml(r ? `${r.h1Count} (${r.h1Texts[0] ?? "—"})` : "—")}</td><td>${escapeHtml(`${domH1s.length} (${domH1s[0]?.text ?? "—"})`)}</td></tr>
+          <tr><td>JSON-LD</td><td>${escapeHtml(r ? `${r.jsonLdCount} (${r.jsonLdErrors.length === 0 ? "valid" : "invalid"})` : "—")}</td><td>${escapeHtml(p.jsonLdBlocks?.length ?? 0)}</td></tr>
+          <tr><td>Lang / Viewport</td><td>${escapeHtml(`${r?.lang ?? "missing"} / ${r?.viewport ? "present" : "missing"}`)}</td><td>${escapeHtml(`${p.lang ?? "missing"} / ${p.viewport ? "present" : "missing"}`)}</td></tr>
+        </tbody>
+      </table>`;
+    })
+    .join("\n")}
 </section>`;
 
   const warningsHtml =
@@ -499,7 +588,12 @@ function renderHtml(audit: AuditDetail): string {
     <header>
       <h1>SEO / GEO Audit — ${escapeHtml(audit.domain)}</h1>
       <div class="meta-line">
-        Target: ${escapeHtml(audit.targetUrl)} · Audited ${escapeHtml(auditDate)} · ${escapeHtml(audit.pagesCrawled)} pages · model ${escapeHtml(model)} · duration ${escapeHtml(durationSec)}s
+        Target: ${escapeHtml(audit.targetUrl)} · ${escapeHtml(formatExecutionHeaderLines(audit, report).summaryLine)}
+        ${
+          formatExecutionHeaderLines(audit, report).agentSummary
+            ? `<br/>Agents: ${escapeHtml(formatExecutionHeaderLines(audit, report).agentSummary!)}`
+            : ""
+        }
       </div>
       <div class="overall-box" style="color: ${scoreBandColor(overall)};">
         Overall Score: ${escapeHtml(overall)}/100 (${escapeHtml(scoreBandLabel(overall))})

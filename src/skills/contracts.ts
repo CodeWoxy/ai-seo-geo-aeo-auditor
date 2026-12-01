@@ -64,6 +64,34 @@ export type QuickWin = {
   fixSummary: string;
 };
 
+export type AgentExecutionStatus =
+  | "done"
+  | "timed_out"
+  | "fallback"
+  | "unavailable"
+  | "skipped";
+
+export type AgentRunInfo = {
+  status: AgentExecutionStatus;
+  elapsedMs: number;
+  issueCount: number;
+  error?: string;
+};
+
+export type ReportExecutionMeta = {
+  modelUsed: string | null;
+  synthesisMode: "llm" | "deterministic_fallback" | "deterministic_only";
+  synthesisReason?: string | null;
+  totalTokens: number;
+  durationMs: number;
+  agentStatuses: {
+    technical: AgentRunInfo;
+    onpage_eeat: AgentRunInfo;
+    schema_geo: AgentRunInfo;
+    remediation_synthesizer: AgentRunInfo;
+  };
+};
+
 export type FinalReport = {
   executiveSummary: string;
   overallScore: number;
@@ -77,6 +105,7 @@ export type FinalReport = {
   quickWins: QuickWin[];
   generatedAssets: GeneratedAssets;
   warnings: string[];
+  executionMeta?: ReportExecutionMeta;
 };
 
 export type PageTelemetry = InspectRenderedPageResult & {

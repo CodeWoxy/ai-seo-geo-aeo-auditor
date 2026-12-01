@@ -82,6 +82,35 @@ export function ScoreOverview({ audit, previous }: ScoreOverviewProps) {
   const cats = audit.categoryScores ?? audit.report?.categoryScores;
   const warnings = audit.report?.warnings ?? [];
   const quickWins = audit.report?.quickWins ?? [];
+  const execMeta = audit.report?.executionMeta;
+
+  const synthesisLabel =
+    execMeta?.synthesisMode === "deterministic_fallback"
+      ? execMeta.synthesisReason || "deterministic synthesis — LLM synthesis fallback"
+      : execMeta?.synthesisMode === "deterministic_only"
+        ? "deterministic synthesis (rules only)"
+        : execMeta?.synthesisMode === "llm"
+          ? "LLM synthesis"
+          : audit.modelUsed
+            ? "LLM synthesis"
+            : "deterministic synthesis (rules only)";
+
+  const durationSec = (execMeta?.durationMs ?? audit.durationMs)
+    ? `${(((execMeta?.durationMs ?? audit.durationMs) || 0) / 1000).toFixed(1)}s`
+    : "—";
+
+  const agentEntries = execMeta?.agentStatuses
+    ? ([
+        { key: "technical", label: "Technical", info: execMeta.agentStatuses.technical },
+        { key: "onpage_eeat", label: "On-Page & E-E-A-T", info: execMeta.agentStatuses.onpage_eeat },
+        { key: "schema_geo", label: "Schema & GEO", info: execMeta.agentStatuses.schema_geo },
+        {
+          key: "remediation_synthesizer",
+          label: "Synthesizer",
+          info: execMeta.agentStatuses.remediation_synthesizer,
+        },
+      ] as const)
+    : null;
 
   const radius = 46;
   const circumference = 2 * Math.PI * radius;
@@ -90,6 +119,83 @@ export function ScoreOverview({ audit, previous }: ScoreOverviewProps) {
 
   return (
     <div className="space-y-4">
+      {/* Report Execution Header (Model, Agent Statuses, Tokens, Duration, Synthesis Mode) */}
+      <div className="rounded-xl border border-slate-200/80 bg-white px-4 py-3 text-xs text-slate-600">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+            <span>
+              <span className="font-semibold text-slate-700">Model:</span>{" "}
+              <code className="font-mono text-slate-900">
+                {execMeta?.modelUsed ?? audit.modelUsed ?? "deterministic-only"}
+              </code>
+            </span>
+            <span>
+              <span className="font-semibold text-slate-700">Tokens:</span>{" "}
+              <span className="font-mono text-slate-900">
+                {(execMeta?.totalTokens ?? audit.totalTokens ?? 0).toLocaleString()}
+              </span>
+            </span>
+            <span>
+              <span className="font-semibold text-slate-700">Duration:</span>{" "}
+              <span className="font-mono text-slate-900">{durationSec}</span>
+            </span>
+            <span>
+              <span className="font-semibold text-slate-700">Synthesis:</span>{" "}
+              <span
+                className={clsx(
+                  "font-medium",
+                  execMeta?.synthesisMode === "deterministic_fallback"
+                    ? "text-amber-700"
+                    : "text-slate-900"
+                )}
+              >
+                {synthesisLabel}
+              </span>
+            </span>
+          </div>
+        </div>
+        {agentEntries && (
+          <div className="mt-2 flex flex-wrap items-center gap-2 border-t border-slate-100 pt-2">
+            <span className="font-semibold text-slate-500">Agents:</span>
+            {agentEntries.map((item) => {
+              const st = item.info.status;
+              const badgeCls =
+                st === "done"
+                  ? "border-emerald-200 bg-emerald-50 text-emerald-700"
+                  : st === "timed_out"
+                    ? "border-rose-200 bg-rose-50 text-rose-700"
+                    : st === "fallback" || st === "unavailable"
+                      ? "border-amber-200 bg-amber-50 text-amber-800"
+                      : "border-slate-200 bg-slate-50 text-slate-600";
+              const stLabel =
+                st === "timed_out"
+                  ? "timed out"
+                  : st === "unavailable"
+                    ? "agent unavailable"
+                    : st;
+              return (
+                <span
+                  key={item.key}
+                  className={clsx(
+                    "inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-mono text-[11px]",
+                    badgeCls
+                  )}
+                  title={item.info.error}
+                >
+                  <span>{item.label}:</span>
+                  <span className="font-semibold">{stLabel}</span>
+                  {item.info.elapsedMs > 0 && (
+                    <span className="opacity-75">
+                      ({(item.info.elapsedMs / 1000).toFixed(1)}s)
+                    </span>
+                  )}
+                </span>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
       {warnings.length > 0 && (
         <div className="rounded-xl border border-amber-200 bg-amber-50/90 px-4 py-3 text-xs text-amber-900">
           <div className="flex items-center gap-1.5 font-semibold">

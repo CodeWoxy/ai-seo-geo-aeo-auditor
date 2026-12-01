@@ -177,6 +177,7 @@ export function buildAgentSystemPrompt(skill: SkillMeta): string {
 ---
 RUNTIME REMINDERS
 - You have at most 3 tool-call rounds and 6 tool calls total. Tools: ${toolNames}.
+- Inspect BOTH \`rawHtml\` and rendered DOM fields on each page (plus \`deterministicFindings.rawVsRenderedMismatches\` and \`domainManifests.httpRedirect\`). Judge crawler-facing tags by the worse of raw HTML vs rendered DOM, and cite ONLY URLs present in \`crawledUrls\` (using the exact \`crawledUrls.length\` count).
 - Respond with ONLY the JSON object defined in the Output Contract section. No prose, no fences.
 - Today (for date reasoning): ${isoDate}`;
 }

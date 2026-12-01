@@ -584,6 +584,52 @@ export function SettingsModal({
               />
               Respect <code className="font-mono">robots.txt</code> disallow rules
             </label>
+
+            <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <div>
+                <label className="block text-xs font-medium text-slate-600">
+                  Per-Agent Timeout (30–300s)
+                </label>
+                <input
+                  type="number"
+                  min={30}
+                  max={300}
+                  value={draft.agentTimeoutSec}
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      agentTimeoutSec: Math.min(
+                        300,
+                        Math.max(30, parseInt(e.target.value, 10) || 180)
+                      ),
+                    })
+                  }
+                  className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-1.5 font-mono text-sm"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-600">
+                  Synthesizer Timeout (30–240s)
+                </label>
+                <input
+                  type="number"
+                  min={30}
+                  max={240}
+                  value={draft.synthesizerTimeoutSec}
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      synthesizerTimeoutSec: Math.min(
+                        240,
+                        Math.max(30, parseInt(e.target.value, 10) || 120)
+                      ),
+                    })
+                  }
+                  className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-1.5 font-mono text-sm"
+                />
+              </div>
+            </div>
           </div>
         </div>
 

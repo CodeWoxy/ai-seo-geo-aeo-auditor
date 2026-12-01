@@ -180,90 +180,187 @@ export function PagesInspectorTable({ pages }: PagesInspectorTableProps) {
                     </td>
                   </tr>
 
-                  {expanded && (
-                    <tr className="bg-slate-50/70">
-                      <td colSpan={8} className="px-6 py-4 text-xs">
-                        <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-                          <div className="space-y-1.5">
-                            <div>
-                              <span className="font-semibold text-slate-700">
-                                Title:{" "}
-                              </span>
-                              <span className="text-slate-600">
-                                {p.title ?? "—"}
-                              </span>
-                            </div>
-                            <div>
-                              <span className="font-semibold text-slate-700">
-                                Meta description:{" "}
-                              </span>
-                              <span className="text-slate-600">
-                                {p.description ?? "—"}
-                              </span>
-                            </div>
-                            <div>
-                              <span className="font-semibold text-slate-700">
-                                Canonical:{" "}
-                              </span>
-                              <span className="font-mono text-slate-600">
-                                {p.canonical ?? "—"}
-                              </span>
-                            </div>
-                            <div>
-                              <span className="font-semibold text-slate-700">
-                                Meta robots:{" "}
-                              </span>
-                              <span className="font-mono text-slate-600">
-                                {p.robotsMeta ?? "—"}
-                              </span>
-                            </div>
-                            <div>
-                              <span className="font-semibold text-slate-700">
-                                Lang / Viewport:{" "}
-                              </span>
-                              <span className="text-slate-600">
-                                {p.lang ?? "missing"} ·{" "}
-                                {p.viewport ? "present" : "missing"}
-                              </span>
-                            </div>
-                          </div>
+                  {expanded && (() => {
+                    const raw = p.rawHtml;
+                    const domH1s = (p.headings ?? []).filter((h) => h.level === 1);
+                    const domLdCount = p.jsonLdBlocks?.length ?? 0;
+                    const domLdInvalid = (p.jsonLdBlocks ?? []).some(
+                      (b) => typeof b === "object" && b !== null && "rawParseError" in b
+                    );
+                    const rawOgImg = raw?.ogTags?.["og:image"] ?? "";
+                    const domOgImg = p.ogTags?.["og:image"] ?? "";
+                    const rawOgCount = Object.keys(raw?.ogTags ?? {}).length;
+                    const domOgCount = Object.keys(p.ogTags ?? {}).length;
+                    const rawTwCount = Object.keys(raw?.twitterTags ?? {}).length;
+                    const domTwCount = Object.keys(p.twitterTags ?? {}).length;
 
-                          <div className="space-y-1.5">
+                    const normText = (v: string | null | undefined) =>
+                      (v ?? "").replace(/\s+/g, " ").trim().toLowerCase();
+                    const normUrl = (v: string | null | undefined) => {
+                      const s = (v ?? "").trim();
+                      if (!s) return "";
+                      try {
+                        return new URL(s, p.finalUrl || p.url).href.replace(/\/+$/, "");
+                      } catch {
+                        return s.replace(/\/+$/, "");
+                      }
+                    };
+
+                    const compareRows: Array<{
+                      label: string;
+                      rawVal: string;
+                      renderedVal: string;
+                      mismatch: boolean;
+                    }> = [
+                      {
+                        label: "Title",
+                        rawVal: raw?.title ?? "—",
+                        renderedVal: p.title ?? "—",
+                        mismatch: Boolean(raw && !raw.error && normText(raw.title) !== normText(p.title)),
+                      },
+                      {
+                        label: "Meta description",
+                        rawVal: raw?.description ?? "—",
+                        renderedVal: p.description ?? "—",
+                        mismatch: Boolean(raw && !raw.error && normText(raw.description) !== normText(p.description)),
+                      },
+                      {
+                        label: "Canonical",
+                        rawVal: raw?.canonical ?? "—",
+                        renderedVal: p.canonical ?? "—",
+                        mismatch: Boolean(raw && !raw.error && normUrl(raw.canonical) !== normUrl(p.canonical)),
+                      },
+                      {
+                        label: "Robots meta",
+                        rawVal: raw?.robotsMeta ?? "—",
+                        renderedVal: p.robotsMeta ?? "—",
+                        mismatch: Boolean(raw && !raw.error && normText(raw.robotsMeta) !== normText(p.robotsMeta)),
+                      },
+                      {
+                        label: "Open Graph / og:image",
+                        rawVal: raw ? `${rawOgCount} tag(s) · og:image: ${rawOgImg || "missing"}` : "—",
+                        renderedVal: `${domOgCount} tag(s) · og:image: ${domOgImg || "missing"}`,
+                        mismatch: Boolean(raw && !raw.error && ((!rawOgImg && Boolean(domOgImg)) || (rawOgCount === 0 && domOgCount > 0))),
+                      },
+                      {
+                        label: "Twitter tags",
+                        rawVal: raw ? `${rawTwCount} tag(s)` : "—",
+                        renderedVal: `${domTwCount} tag(s)`,
+                        mismatch: Boolean(raw && !raw.error && rawTwCount === 0 && domTwCount > 0),
+                      },
+                      {
+                        label: "H1 count + text",
+                        rawVal: raw ? `${raw.h1Count} · ${raw.h1Texts[0] || "—"}` : "—",
+                        renderedVal: `${domH1s.length} · ${domH1s[0]?.text || "—"}`,
+                        mismatch: Boolean(
+                          raw &&
+                            !raw.error &&
+                            (raw.h1Count !== domH1s.length ||
+                              normText(raw.h1Texts[0]) !== normText(domH1s[0]?.text))
+                        ),
+                      },
+                      {
+                        label: "JSON-LD",
+                        rawVal: raw
+                          ? `${raw.jsonLdCount} block(s) (${raw.jsonLdErrors.length === 0 ? "valid" : `${raw.jsonLdErrors.length} invalid`})`
+                          : "—",
+                        renderedVal: `${domLdCount} block(s) (${!domLdInvalid ? "valid" : "invalid"})`,
+                        mismatch: Boolean(raw && !raw.error && raw.jsonLdCount !== domLdCount),
+                      },
+                      {
+                        label: "Lang",
+                        rawVal: raw?.lang ?? "missing",
+                        renderedVal: p.lang ?? "missing",
+                        mismatch: Boolean(raw && !raw.error && normText(raw.lang) !== normText(p.lang)),
+                      },
+                      {
+                        label: "Viewport",
+                        rawVal: raw?.viewport ? "present" : "missing",
+                        renderedVal: p.viewport ? "present" : "missing",
+                        mismatch: Boolean(raw && !raw.error && Boolean(raw.viewport) !== Boolean(p.viewport)),
+                      },
+                    ];
+
+                    return (
+                      <tr className="bg-slate-50/70">
+                        <td colSpan={8} className="px-6 py-4 text-xs">
+                          <div className="space-y-4">
                             <div>
-                              <span className="font-semibold text-slate-700">
-                                Headings ({p.headings?.length ?? 0}):{" "}
-                              </span>
-                              <span className="text-slate-600">
-                                {(p.headings ?? [])
-                                  .slice(0, 6)
-                                  .map((h) => `H${h.level}: ${h.text}`)
-                                  .join(" | ") || "—"}
-                              </span>
+                              <div className="mb-2 flex items-center justify-between">
+                                <span className="font-semibold text-slate-800">
+                                  Raw HTML vs Rendered DOM
+                                </span>
+                                {raw?.error && (
+                                  <span className="text-amber-700">
+                                    Raw fetch note: {raw.error}
+                                  </span>
+                                )}
+                              </div>
+                              <div className="overflow-x-auto rounded-lg border border-slate-200 bg-white">
+                                <table className="w-full border-collapse text-xs">
+                                  <thead className="border-b border-slate-200 bg-slate-50 text-left text-[11px] font-semibold text-slate-600">
+                                    <tr>
+                                      <th className="w-40 px-3 py-2">Field</th>
+                                      <th className="px-3 py-2">Raw HTML (No JS)</th>
+                                      <th className="px-3 py-2">Rendered DOM (Chromium)</th>
+                                    </tr>
+                                  </thead>
+                                  <tbody className="divide-y divide-slate-100">
+                                    {compareRows.map((row) => (
+                                      <tr
+                                        key={row.label}
+                                        className={row.mismatch ? "bg-amber-50/60" : undefined}
+                                      >
+                                        <td className="px-3 py-2 font-medium text-slate-700">
+                                          {row.label}
+                                          {row.mismatch && (
+                                            <span className="ml-1.5 rounded bg-amber-100 px-1 py-0.5 text-[10px] font-semibold text-amber-800">
+                                              mismatch
+                                            </span>
+                                          )}
+                                        </td>
+                                        <td className="max-w-xs break-words px-3 py-2 font-mono text-[11px] text-slate-700">
+                                          {row.rawVal}
+                                        </td>
+                                        <td className="max-w-xs break-words px-3 py-2 font-mono text-[11px] text-slate-700">
+                                          {row.renderedVal}
+                                        </td>
+                                      </tr>
+                                    ))}
+                                  </tbody>
+                                </table>
+                              </div>
                             </div>
-                            <div>
-                              <span className="font-semibold text-slate-700">
-                                Links:{" "}
-                              </span>
-                              <span className="text-slate-600">
-                                {p.linkStats?.internalLinks ?? 0} internal ·{" "}
-                                {p.linkStats?.externalLinks ?? 0} external ·{" "}
-                                {p.linkStats?.genericAnchorCount ?? 0} generic
-                                anchors
-                              </span>
-                            </div>
-                            <div>
-                              <span className="font-semibold text-slate-700">
-                                JSON-LD blocks:{" "}
-                              </span>
-                              <span className="font-mono text-slate-600">
-                                {p.jsonLdBlocks?.length ?? 0}
-                              </span>
+
+                            <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+                              <div>
+                                <span className="font-semibold text-slate-700">
+                                  Headings ({p.headings?.length ?? 0}):{" "}
+                                </span>
+                                <span className="text-slate-600">
+                                  {(p.headings ?? [])
+                                    .slice(0, 6)
+                                    .map((h) => `H${h.level}: ${h.text}`)
+                                    .join(" | ") || "—"}
+                                </span>
+                              </div>
+                              <div>
+                                <span className="font-semibold text-slate-700">
+                                  Links &amp; Words:{" "}
+                                </span>
+                                <span className="text-slate-600">
+                                  {p.linkStats?.internalLinks ?? 0} internal ·{" "}
+                                  {p.linkStats?.externalLinks ?? 0} external ·{" "}
+                                  {p.linkStats?.genericAnchorCount ?? 0} generic anchors · Raw words:{" "}
+                                  {raw?.wordCount ?? "—"} / Rendered words: {p.wordCount}
+                                </span>
+                              </div>
                             </div>
                           </div>
-                        </div>
-                      </td>
-                    </tr>
-                  )}
+                        </td>
+                      </tr>
+                    );
+                  })()}
                 </React.Fragment>
               );
             })}

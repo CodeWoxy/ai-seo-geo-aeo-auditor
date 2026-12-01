@@ -1,25 +1,33 @@
 /**
  * src/llm/orchestrator.ts
- * Multi-agent orchestrator: runs Agents 1–3 in parallel with bounded tool loops,
- * then Agent 4 synthesis (with deterministic fallback scorer on failure).
- * Plan 07 §orchestrator.ts
+ * Multi-agent orchestrator: runs Agents 1–3 in parallel with hard per-agent
+ * deadlines, then Agent 4 synthesis with fast deterministic fallback and
+ * reproducible deterministic-base scoring.
  */
 
 import type { Browser } from "playwright";
 import type { ZodType, ZodTypeDef } from "zod";
-import type { CrawlResult } from "@/crawler/crawlEngine";
-import type { DeterministicFindings } from "@/crawler/deterministicRules";
+import { normalizeCrawlUrl, type CrawlResult } from "@/crawler/crawlEngine";
+import {
+  computeDeterministicBaseline,
+  type DeterministicBaseline,
+  type DeterministicFindings,
+} from "@/crawler/deterministicRules";
 import type { CompactTelemetryContext } from "@/crawler/telemetry";
 import {
   zAgentVerdict,
   zFinalReport,
   zSchemaGeoVerdict,
+  type AgentExecutionStatus,
+  type AgentRunInfo,
   type AgentVerdict,
   type FinalReport,
   type GeneratedAssets,
   type IssueCategory,
   type IssueDraft,
+  type ReportExecutionMeta,
   type SchemaGeoVerdict,
+  type Severity,
 } from "@/skills/contracts";
 import {
   buildAgentSystemPrompt,
@@ -34,15 +42,23 @@ import {
   type LlmConfig,
   type LlmUsage,
 } from "./client";
-import { generateJson } from "./structuredJson";
+import { AgentTimeoutError, generateJson } from "./structuredJson";
 
 // ─── Types ─────────────────────────────────────────────────────────────────────
 
 export type OrchestrationEvent = (
   evt:
-    | { type: "agent_started"; agent: string }
+    | { type: "agent_started"; agent: string; deadlineMs: number }
     | { type: "agent_update"; agent: string; message: string }
-    | { type: "agent_finished"; agent: string; score: number | null; issueCount: number }
+    | {
+        type: "agent_finished";
+        agent: string;
+        status: AgentExecutionStatus;
+        elapsedMs: number;
+        score: number | null;
+        issueCount: number;
+        error?: string;
+      }
     | { type: "usage"; tokens: number }
 ) => void;
 
@@ -59,68 +75,224 @@ const AGENT_TOOLS = [
   "measure_core_vitals",
 ];
 
-// ─── Deterministic Fallback Scorer ─────────────────────────────────────────────
-
-const SEVERITY_PENALTY: Record<IssueDraft["severity"], number> = {
-  critical: 18,
-  high: 10,
-  medium: 5,
-  low: 2,
+const SEVERITY_ORDER: Record<Severity, number> = {
+  critical: 0,
+  high: 1,
+  medium: 2,
+  low: 3,
 };
 
-function scoreCategoryFromIssues(
-  issues: IssueDraft[],
-  category: IssueCategory,
-  agentScore?: number
-): number {
-  const catIssues = issues.filter((i) => i.category === category);
-  if (catIssues.length === 0 && typeof agentScore === "number") {
-    return Math.max(0, Math.min(100, Math.round(agentScore)));
+const NOVEL_LLM_PENALTY: Record<Severity, number> = {
+  critical: 4,
+  high: 2,
+  medium: 1,
+  low: 1,
+};
+
+const MAX_LLM_DELTA_PER_CATEGORY = 5;
+
+// ─── Helpers: Asset & Issue Reconciliation (P2-9 + P0-4) ───────────────────────
+
+function safeNormUrl(raw: string): string | null {
+  try {
+    return normalizeCrawlUrl(raw.trim());
+  } catch {
+    return null;
   }
-  const penalty = catIssues.reduce(
-    (sum, issue) => sum + (SEVERITY_PENALTY[issue.severity] ?? 5),
-    0
-  );
-  const computed = Math.max(0, Math.min(100, 100 - penalty));
-  if (typeof agentScore === "number") {
-    return Math.round((agentScore + computed) / 2);
-  }
-  return computed;
 }
 
-export function buildFallbackReport(input: {
-  agentOutputs: {
-    technical?: AgentVerdict;
-    onpage_eeat?: AgentVerdict;
-    schema_geo?: SchemaGeoVerdict;
-  };
-  warnings: string[];
-}): FinalReport {
-  const allIssues: IssueDraft[] = [
-    ...(input.agentOutputs.technical?.issues ?? []),
-    ...(input.agentOutputs.onpage_eeat?.issues ?? []),
-    ...(input.agentOutputs.schema_geo?.issues ?? []),
-  ];
+export function sanitizeGeneratedAssets(
+  assets: GeneratedAssets,
+  crawl: CrawlResult | undefined,
+  warnings: string[]
+): GeneratedAssets {
+  if (!crawl || crawl.pages.length === 0) return assets;
 
-  const technical = scoreCategoryFromIssues(
-    allIssues,
-    "Technical",
-    input.agentOutputs.technical?.score
+  const crawledSet = new Set<string>();
+  const linkedSet = new Set<string>();
+
+  for (const p of crawl.pages) {
+    const f = safeNormUrl(p.finalUrl || p.url);
+    const u = safeNormUrl(p.url);
+    if (f) crawledSet.add(f);
+    if (u) crawledSet.add(u);
+    for (const link of p.linkStats.internalLinkUrls ?? []) {
+      const nl = safeNormUrl(link);
+      if (nl) linkedSet.add(nl);
+    }
+  }
+
+  let llmsTxtDraft = assets.llmsTxtDraft;
+  if (llmsTxtDraft) {
+    const keptLines: string[] = [];
+    for (const line of llmsTxtDraft.split(/\r?\n/)) {
+      const mdLinkRegex = /\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g;
+      let match: RegExpExecArray | null;
+      let dropLine = false;
+      let hasUncrawledLinked = false;
+      const lineLinks: string[] = [];
+
+      while ((match = mdLinkRegex.exec(line)) !== null) {
+        lineLinks.push(match[2]);
+      }
+
+      for (const href of lineLinks) {
+        const norm = safeNormUrl(href);
+        if (norm && crawledSet.has(norm)) {
+          continue;
+        }
+        if (norm && linkedSet.has(norm)) {
+          hasUncrawledLinked = true;
+        } else {
+          dropLine = true;
+          warnings.push(`Removed unverified/uncrawled URL from llmsTxtDraft: ${href}`);
+          break;
+        }
+      }
+
+      if (dropLine) continue;
+      if (hasUncrawledLinked && !/linked,\s*not crawled/i.test(line)) {
+        keptLines.push(`${line} (linked, not crawled)`);
+      } else {
+        keptLines.push(line);
+      }
+    }
+    llmsTxtDraft = keptLines.join("\n").trim() || null;
+  }
+
+  let recommendedJsonLd = assets.recommendedJsonLd;
+  if (recommendedJsonLd && recommendedJsonLd.length > 0) {
+    const filtered = recommendedJsonLd.filter((entry) => {
+      const norm = safeNormUrl(entry.pageUrl);
+      if (norm && crawledSet.has(norm)) return true;
+      warnings.push(
+        `Removed JSON-LD recommendation for uncrawled URL: ${entry.pageUrl}`
+      );
+      return false;
+    });
+    recommendedJsonLd = filtered.length > 0 ? filtered : null;
+  }
+
+  return {
+    llmsTxtDraft,
+    robotsTxtSnippet: assets.robotsTxtSnippet,
+    recommendedJsonLd,
+  };
+}
+
+function reconcileCrawledCountText(
+  text: string,
+  actualCrawledCount: number
+): string {
+  return text.replace(
+    /\b(\d+)\s+content-rich\s+pages\b/gi,
+    (_full, numStr: string) => {
+      const num = parseInt(numStr, 10);
+      if (num === actualCrawledCount) return `${actualCrawledCount} crawled pages`;
+      return `${actualCrawledCount} crawled pages`;
+    }
   );
-  const onPage = scoreCategoryFromIssues(
-    allIssues,
-    "On-Page",
-    input.agentOutputs.onpage_eeat?.score
+}
+
+function normalizeIssueKey(issue: IssueDraft): string {
+  return `${issue.category}:${issue.title.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim()}`;
+}
+
+function mergeIssuesWithBaseline(
+  baselineIssues: IssueDraft[],
+  llmIssues: IssueDraft[],
+  actualCrawledCount?: number
+): { merged: IssueDraft[]; novelLlmIssues: IssueDraft[] } {
+  const merged: IssueDraft[] = [];
+  const seenIds = new Set<string>();
+  const seenKeys = new Set<string>();
+
+  for (const base of baselineIssues) {
+    merged.push(base);
+    seenIds.add(base.id);
+    seenKeys.add(normalizeIssueKey(base));
+  }
+
+  const novelLlmIssues: IssueDraft[] = [];
+  for (const rawIssue of llmIssues) {
+    const issue =
+      typeof actualCrawledCount === "number"
+        ? {
+            ...rawIssue,
+            evidence: reconcileCrawledCountText(
+              rawIssue.evidence,
+              actualCrawledCount
+            ),
+          }
+        : rawIssue;
+
+    const key = normalizeIssueKey(issue);
+    if (seenIds.has(issue.id) || seenKeys.has(key)) {
+      continue;
+    }
+
+    // Also skip obvious semantic overlap on key deterministic topics
+    const lowerTitle = issue.title.toLowerCase();
+    const overlapsBaseline = baselineIssues.some((b) => {
+      if (b.category !== issue.category) return false;
+      const bt = b.title.toLowerCase();
+      if (
+        (bt.includes("robots.txt") && lowerTitle.includes("robots.txt")) ||
+        (bt.includes("llms.txt") && lowerTitle.includes("llms.txt")) ||
+        (bt.includes("json-ld") && lowerTitle.includes("json-ld")) ||
+        (bt.includes("og:image") && lowerTitle.includes("og:image")) ||
+        (bt.includes("meta description") && lowerTitle.includes("meta description")) ||
+        (bt.includes("<h1>") && lowerTitle.includes("h1")) ||
+        (bt.includes("<title>") && lowerTitle.includes("title")) ||
+        (bt.includes("http") && bt.includes("redirect") && lowerTitle.includes("redirect") && lowerTitle.includes("http"))
+      ) {
+        return true;
+      }
+      return false;
+    });
+
+    seenIds.add(issue.id);
+    seenKeys.add(key);
+    merged.push(issue);
+    if (!overlapsBaseline) {
+      novelLlmIssues.push(issue);
+    }
+  }
+
+  merged.sort((a, b) => {
+    const sDiff = (SEVERITY_ORDER[a.severity] ?? 9) - (SEVERITY_ORDER[b.severity] ?? 9);
+    if (sDiff !== 0) return sDiff;
+    return a.category.localeCompare(b.category);
+  });
+
+  return { merged, novelLlmIssues };
+}
+
+function anchorScoresToBaseline(
+  baseline: DeterministicBaseline,
+  novelLlmIssues: IssueDraft[]
+): {
+  overallScore: number;
+  categoryScores: FinalReport["categoryScores"];
+} {
+  const applyBoundedDelta = (baseScore: number, cat: IssueCategory): number => {
+    const novel = novelLlmIssues.filter((i) => i.category === cat);
+    const extraPenalty = Math.min(
+      MAX_LLM_DELTA_PER_CATEGORY,
+      novel.reduce((sum, i) => sum + (NOVEL_LLM_PENALTY[i.severity] ?? 1), 0)
+    );
+    return Math.max(0, Math.min(100, baseScore - extraPenalty));
+  };
+
+  const technical = applyBoundedDelta(baseline.categoryScores.technical, "Technical");
+  const onPage = applyBoundedDelta(baseline.categoryScores.onPage, "On-Page");
+  const contentAndEEAT = applyBoundedDelta(
+    baseline.categoryScores.contentAndEEAT,
+    "Content & E-E-A-T"
   );
-  const contentAndEEAT = scoreCategoryFromIssues(
-    allIssues,
-    "Content & E-E-A-T",
-    input.agentOutputs.onpage_eeat?.score
-  );
-  const schemaAndGEO = scoreCategoryFromIssues(
-    allIssues,
-    "Schema & GEO",
-    input.agentOutputs.schema_geo?.score
+  const schemaAndGEO = applyBoundedDelta(
+    baseline.categoryScores.schemaAndGEO,
+    "Schema & GEO"
   );
 
   // Plan 00 invariant: weights 0.30 / 0.25 / 0.20 / 0.25, rounded once
@@ -131,25 +303,99 @@ export function buildFallbackReport(input: {
       schemaAndGEO * 0.25
   );
 
-  const generatedAssets: GeneratedAssets = input.agentOutputs.schema_geo
+  return {
+    overallScore,
+    categoryScores: { technical, onPage, contentAndEEAT, schemaAndGEO },
+  };
+}
+
+// ─── Deterministic Fallback Scorer ─────────────────────────────────────────────
+
+const FALLBACK_PENALTY: Record<IssueDraft["severity"], number> = {
+  critical: 18,
+  high: 9,
+  medium: 5,
+  low: 2,
+};
+
+function scoreCategoryWithoutBaseline(
+  issues: IssueDraft[],
+  category: IssueCategory
+): number {
+  const penalty = issues
+    .filter((i) => i.category === category)
+    .reduce((sum, issue) => sum + (FALLBACK_PENALTY[issue.severity] ?? 5), 0);
+  return Math.max(0, Math.min(100, 100 - penalty));
+}
+
+export function buildFallbackReport(input: {
+  agentOutputs: {
+    technical?: AgentVerdict;
+    onpage_eeat?: AgentVerdict;
+    schema_geo?: SchemaGeoVerdict;
+  };
+  warnings: string[];
+  baseline?: DeterministicBaseline;
+  crawl?: CrawlResult;
+  executionMeta?: ReportExecutionMeta;
+  summaryNote?: string;
+}): FinalReport {
+  const llmIssues: IssueDraft[] = [
+    ...(input.agentOutputs.technical?.issues ?? []),
+    ...(input.agentOutputs.onpage_eeat?.issues ?? []),
+    ...(input.agentOutputs.schema_geo?.issues ?? []),
+  ];
+
+  const mergedResult = input.baseline
+    ? mergeIssuesWithBaseline(
+        input.baseline.issues,
+        llmIssues,
+        input.crawl?.pages.length
+      )
+    : { merged: llmIssues, novelLlmIssues: llmIssues };
+
+  const scores = input.baseline
+    ? anchorScoresToBaseline(input.baseline, mergedResult.novelLlmIssues)
+    : (() => {
+        const technical = scoreCategoryWithoutBaseline(mergedResult.merged, "Technical");
+        const onPage = scoreCategoryWithoutBaseline(mergedResult.merged, "On-Page");
+        const contentAndEEAT = scoreCategoryWithoutBaseline(
+          mergedResult.merged,
+          "Content & E-E-A-T"
+        );
+        const schemaAndGEO = scoreCategoryWithoutBaseline(
+          mergedResult.merged,
+          "Schema & GEO"
+        );
+        return {
+          overallScore: Math.round(
+            technical * 0.3 +
+              onPage * 0.25 +
+              contentAndEEAT * 0.2 +
+              schemaAndGEO * 0.25
+          ),
+          categoryScores: { technical, onPage, contentAndEEAT, schemaAndGEO },
+        };
+      })();
+
+  const rawAssets: GeneratedAssets = input.agentOutputs.schema_geo
     ?.generatedAssets ?? {
     llmsTxtDraft: null,
     robotsTxtSnippet: null,
     recommendedJsonLd: null,
   };
 
+  const warnings = [...input.warnings];
+  const generatedAssets = sanitizeGeneratedAssets(rawAssets, input.crawl, warnings);
+
   return {
     executiveSummary:
-      "Analysis completed without full LLM synthesis. Scores and issues below reflect deterministic aggregation of surviving agent findings.",
-    overallScore,
-    categoryScores: {
-      technical,
-      onPage,
-      contentAndEEAT,
-      schemaAndGEO,
-    },
-    issues: allIssues,
-    quickWins: allIssues
+      input.summaryNote ??
+      "Completed using deterministic rules and synthesis fallback. Scores are anchored to deterministic crawl and raw-HTML/rendered-DOM checks.",
+    overallScore: scores.overallScore,
+    categoryScores: scores.categoryScores,
+    issues: mergedResult.merged,
+    quickWins: mergedResult.merged
       .filter((i) => i.severity === "critical" || i.severity === "high")
       .slice(0, 5)
       .map((i) => ({
@@ -159,7 +405,8 @@ export function buildFallbackReport(input: {
         fixSummary: i.fixSummary,
       })),
     generatedAssets,
-    warnings: input.warnings,
+    warnings: Array.from(new Set(warnings)),
+    ...(input.executionMeta ? { executionMeta: input.executionMeta } : {}),
   };
 }
 
@@ -171,6 +418,8 @@ export async function runAgents(input: {
   crawl: CrawlResult;
   cfg: LlmConfig;
   browser: Browser | null;
+  agentTimeoutMs?: number;
+  synthesizerTimeoutMs?: number;
   shouldAbort: () => boolean;
   onEvent: OrchestrationEvent;
 }): Promise<{ report: FinalReport; usage: LlmUsage; warnings: string[] }> {
@@ -178,10 +427,21 @@ export async function runAgents(input: {
     throw new AuditAbortedError();
   }
 
-  const client = makeClient(input.cfg);
+  const orchestratorStart = Date.now();
+  const agentTimeoutMs = Math.max(
+    30_000,
+    Math.min(300_000, input.agentTimeoutMs ?? 180_000)
+  );
+  const synthesizerTimeoutMs = Math.max(
+    30_000,
+    Math.min(240_000, input.synthesizerTimeoutMs ?? 120_000)
+  );
+
+  const client = makeClient(input.cfg, Math.min(agentTimeoutMs, 150_000));
   const toolDefs = openAiToolDefs(AGENT_TOOLS);
   const telemetryJson = JSON.stringify(input.telemetry);
   const warnings: string[] = [];
+  const baseline = computeDeterministicBaseline(input.crawl, input.findings);
 
   let totalUsage: LlmUsage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
   const handleUsage = (u: LlmUsage) => {
@@ -203,7 +463,6 @@ export async function runAgents(input: {
       message: `Agent ${agentName}: calling ${name}`,
     });
 
-    // Fast path: reuse crawl pageCache for validate_structured_data if cached
     if (name === "validate_structured_data") {
       try {
         const parsed = JSON.parse(argsJson) as { url?: string };
@@ -214,14 +473,21 @@ export async function runAgents(input: {
           }
         }
       } catch {
-        // fall through to dispatchTool for normal validation/error reporting
+        // fall through to dispatchTool
       }
     }
 
     return dispatchTool(name, argsJson, toolCtx);
   };
 
-  // ── Phase D1: Agents 1–3 in parallel ────────────────────────────────────────
+  const agentStatuses: ReportExecutionMeta["agentStatuses"] = {
+    technical: { status: "unavailable", elapsedMs: 0, issueCount: 0 },
+    onpage_eeat: { status: "unavailable", elapsedMs: 0, issueCount: 0 },
+    schema_geo: { status: "unavailable", elapsedMs: 0, issueCount: 0 },
+    remediation_synthesizer: { status: "unavailable", elapsedMs: 0, issueCount: 0 },
+  };
+
+  // ── Phase D1: Agents 1–3 in parallel with hard deadlines ────────────────────
   const techSkill = loadSkill("technical");
   const onpageSkill = loadSkill("onpage_eeat");
   const schemaSkill = loadSkill("schema_geo");
@@ -231,46 +497,95 @@ export async function runAgents(input: {
     skill: ReturnType<typeof loadSkill>,
     zodSchema: ZodType<T, ZodTypeDef, unknown>,
     staggerMs = 0
-  ): Promise<T> => {
+  ): Promise<{ value: T; elapsedMs: number }> => {
     if (staggerMs > 0) {
       await new Promise((r) => setTimeout(r, staggerMs));
     }
-    input.onEvent({ type: "agent_started", agent: agentId });
-    const system = buildAgentSystemPrompt(skill);
-    const user = buildAgentUserPrompt({
-      telemetryJson,
-      origin: input.telemetry.origin,
-      toolNames: AGENT_TOOLS,
-    });
-
-    const res = await generateJson<T>({
-      client,
-      cfg: input.cfg,
-      system,
-      user,
-      zodSchema,
-      tools: toolDefs,
-      onToolCall: makeToolHandler(agentId),
-      toolBudget: { maxRounds: 3, maxCalls: 6 },
-      repairAttempts: 1,
-      shouldAbort: input.shouldAbort,
-      onUsage: handleUsage,
-    });
-
-    for (const w of res.warnings) warnings.push(`[${agentId}] ${w}`);
+    const agentStart = Date.now();
     input.onEvent({
-      type: "agent_finished",
+      type: "agent_started",
       agent: agentId,
-      score: res.value.score,
-      issueCount: res.value.issues.length,
+      deadlineMs: agentTimeoutMs,
     });
-    return res.value;
+
+    try {
+      const system = buildAgentSystemPrompt(skill);
+      const user = buildAgentUserPrompt({
+        telemetryJson,
+        origin: input.telemetry.origin,
+        toolNames: AGENT_TOOLS,
+      });
+
+      const res = await generateJson<T>({
+        client,
+        cfg: input.cfg,
+        system,
+        user,
+        zodSchema,
+        tools: toolDefs,
+        onToolCall: makeToolHandler(agentId),
+        toolBudget: { maxRounds: 3, maxCalls: 6 },
+        repairAttempts: 1,
+        deadlineMs: agentTimeoutMs,
+        shouldAbort: input.shouldAbort,
+        onStatus: (msg) =>
+          input.onEvent({
+            type: "agent_update",
+            agent: agentId,
+            message: `Agent ${agentId}: ${msg}`,
+          }),
+        onUsage: handleUsage,
+      });
+
+      const elapsedMs = Date.now() - agentStart;
+      for (const w of res.warnings) warnings.push(`[${agentId}] ${w}`);
+      agentStatuses[agentId] = {
+        status: "done",
+        elapsedMs,
+        issueCount: res.value.issues.length,
+      };
+      input.onEvent({
+        type: "agent_finished",
+        agent: agentId,
+        status: "done",
+        elapsedMs,
+        score: res.value.score,
+        issueCount: res.value.issues.length,
+      });
+      return { value: res.value, elapsedMs };
+    } catch (err: unknown) {
+      const elapsedMs = Date.now() - agentStart;
+      const isTimeout = err instanceof AgentTimeoutError;
+      const status: AgentExecutionStatus = isTimeout ? "timed_out" : "unavailable";
+      const reason = err instanceof Error ? err.message : String(err);
+      agentStatuses[agentId] = {
+        status,
+        elapsedMs,
+        issueCount: 0,
+        error: reason,
+      };
+      warnings.push(
+        isTimeout
+          ? `Agent ${agentId} timed out after ${Math.round(elapsedMs / 1000)}s (agent unavailable; deterministic baseline kept).`
+          : `Agent ${agentId} unavailable: ${reason} (deterministic baseline kept).`
+      );
+      input.onEvent({
+        type: "agent_finished",
+        agent: agentId,
+        status,
+        elapsedMs,
+        score: null,
+        issueCount: 0,
+        error: reason,
+      });
+      throw err;
+    }
   };
 
   const [techResult, onpageResult, schemaResult] = await Promise.allSettled([
     runSpecialist<AgentVerdict>("technical", techSkill, zAgentVerdict, 0),
-    runSpecialist<AgentVerdict>("onpage_eeat", onpageSkill, zAgentVerdict, 500),
-    runSpecialist<SchemaGeoVerdict>("schema_geo", schemaSkill, zSchemaGeoVerdict, 1000),
+    runSpecialist<AgentVerdict>("onpage_eeat", onpageSkill, zAgentVerdict, 400),
+    runSpecialist<SchemaGeoVerdict>("schema_geo", schemaSkill, zSchemaGeoVerdict, 800),
   ]);
 
   if (input.shouldAbort()) {
@@ -283,52 +598,37 @@ export async function runAgents(input: {
     schema_geo?: SchemaGeoVerdict;
   } = {};
 
-  if (techResult.status === "fulfilled") {
-    agentOutputs.technical = techResult.value;
-  } else {
-    const reason =
-      techResult.reason instanceof Error ? techResult.reason.message : String(techResult.reason);
-    warnings.push(`Agent technical failed: ${reason}`);
-    input.onEvent({ type: "agent_finished", agent: "technical", score: null, issueCount: 0 });
-  }
+  if (techResult.status === "fulfilled") agentOutputs.technical = techResult.value.value;
+  if (onpageResult.status === "fulfilled") agentOutputs.onpage_eeat = onpageResult.value.value;
+  if (schemaResult.status === "fulfilled") agentOutputs.schema_geo = schemaResult.value.value;
 
-  if (onpageResult.status === "fulfilled") {
-    agentOutputs.onpage_eeat = onpageResult.value;
-  } else {
-    const reason =
-      onpageResult.reason instanceof Error
-        ? onpageResult.reason.message
-        : String(onpageResult.reason);
-    warnings.push(`Agent onpage_eeat failed: ${reason}`);
-    input.onEvent({ type: "agent_finished", agent: "onpage_eeat", score: null, issueCount: 0 });
-  }
-
-  if (schemaResult.status === "fulfilled") {
-    agentOutputs.schema_geo = schemaResult.value;
-  } else {
-    const reason =
-      schemaResult.reason instanceof Error
-        ? schemaResult.reason.message
-        : String(schemaResult.reason);
-    warnings.push(`Agent schema_geo failed: ${reason}`);
-    input.onEvent({ type: "agent_finished", agent: "schema_geo", score: null, issueCount: 0 });
-  }
-
-  // ── Phase D2: Agent 4 Remediation Synthesizer ───────────────────────────────
+  // ── Phase D2: Agent 4 Remediation Synthesizer (fast-fail deadline) ───────────
   const synthSkill = loadSkill("remediation_synthesizer");
-  input.onEvent({ type: "agent_started", agent: "remediation_synthesizer" });
+  const synthStart = Date.now();
+  input.onEvent({
+    type: "agent_started",
+    agent: "remediation_synthesizer",
+    deadlineMs: synthesizerTimeoutMs,
+  });
 
   let report: FinalReport;
-  const preservedAssets: GeneratedAssets = agentOutputs.schema_geo
+  const rawPreservedAssets: GeneratedAssets = agentOutputs.schema_geo
     ?.generatedAssets ?? {
     llmsTxtDraft: null,
     robotsTxtSnippet: null,
     recommendedJsonLd: null,
   };
+  const sanitizedAssets = sanitizeGeneratedAssets(
+    rawPreservedAssets,
+    input.crawl,
+    warnings
+  );
+
+  let synthesisMode: ReportExecutionMeta["synthesisMode"] = "llm";
+  let synthesisReason: string | null = null;
 
   try {
     const synthSystem = buildAgentSystemPrompt(synthSkill);
-    // Avoid forcing Agent 4 to echo large generatedAssets verbatim (preserved directly below)
     const compactAgentOutputs = {
       ...agentOutputs,
       ...(agentOutputs.schema_geo
@@ -338,22 +638,26 @@ export async function runAgents(input: {
               score: agentOutputs.schema_geo.score,
               issues: agentOutputs.schema_geo.issues,
               generatedAssets: {
-                llmsTxtDraft: preservedAssets.llmsTxtDraft
+                llmsTxtDraft: sanitizedAssets.llmsTxtDraft
                   ? "[preserved verbatim]"
                   : null,
-                robotsTxtSnippet: preservedAssets.robotsTxtSnippet
+                robotsTxtSnippet: sanitizedAssets.robotsTxtSnippet
                   ? "[preserved verbatim]"
                   : null,
-                recommendedJsonLd: preservedAssets.recommendedJsonLd
-                  ? `[${preservedAssets.recommendedJsonLd.length} blocks preserved verbatim]`
+                recommendedJsonLd: sanitizedAssets.recommendedJsonLd
+                  ? `[${sanitizedAssets.recommendedJsonLd.length} blocks preserved verbatim]`
                   : null,
               },
             },
           }
         : {}),
     };
+
     const synthUser = JSON.stringify({
       origin: input.telemetry.origin,
+      crawledUrls: input.telemetry.crawledUrls,
+      pagesCrawled: input.crawl.pages.length,
+      deterministicBaselineScores: baseline.categoryScores,
       agentOutputs: compactAgentOutputs,
       warnings,
     });
@@ -365,20 +669,57 @@ export async function runAgents(input: {
       user: synthUser,
       zodSchema: zFinalReport,
       repairAttempts: 1,
+      deadlineMs: synthesizerTimeoutMs,
       shouldAbort: input.shouldAbort,
+      onStatus: (msg) =>
+        input.onEvent({
+          type: "agent_update",
+          agent: "remediation_synthesizer",
+          message: `Agent remediation_synthesizer: ${msg}`,
+        }),
       onUsage: handleUsage,
     });
 
+    const synthElapsed = Date.now() - synthStart;
     for (const w of synthRes.warnings) warnings.push(`[remediation_synthesizer] ${w}`);
+
+    const merged = mergeIssuesWithBaseline(
+      baseline.issues,
+      synthRes.value.issues,
+      input.crawl.pages.length
+    );
+    const anchored = anchorScoresToBaseline(baseline, merged.novelLlmIssues);
+
+    agentStatuses.remediation_synthesizer = {
+      status: "done",
+      elapsedMs: synthElapsed,
+      issueCount: merged.merged.length,
+    };
+
+    const executionMeta: ReportExecutionMeta = {
+      modelUsed: input.cfg.modelId,
+      synthesisMode: "llm",
+      synthesisReason: null,
+      totalTokens: totalUsage.totalTokens,
+      durationMs: Date.now() - orchestratorStart,
+      agentStatuses,
+    };
+
     report = {
       ...synthRes.value,
-      generatedAssets: preservedAssets,
-      warnings: [...new Set([...warnings, ...(synthRes.value.warnings ?? [])])],
+      overallScore: anchored.overallScore,
+      categoryScores: anchored.categoryScores,
+      issues: merged.merged,
+      generatedAssets: sanitizedAssets,
+      warnings: Array.from(new Set([...warnings, ...(synthRes.value.warnings ?? [])])),
+      executionMeta,
     };
 
     input.onEvent({
       type: "agent_finished",
       agent: "remediation_synthesizer",
+      status: "done",
+      elapsedMs: synthElapsed,
       score: report.overallScore,
       issueCount: report.issues.length,
     });
@@ -386,14 +727,55 @@ export async function runAgents(input: {
     if (err instanceof AuditAbortedError || input.shouldAbort()) {
       throw new AuditAbortedError();
     }
+    const synthElapsed = Date.now() - synthStart;
+    const isTimeout = err instanceof AgentTimeoutError;
     const reason = err instanceof Error ? err.message : String(err);
-    warnings.push(`Agent remediation_synthesizer failed: ${reason}; deterministic fallback used.`);
-    report = buildFallbackReport({ agentOutputs, warnings });
+    synthesisMode = "deterministic_fallback";
+    synthesisReason = isTimeout
+      ? "deterministic synthesis — LLM synthesis timed out"
+      : `deterministic synthesis — LLM synthesis failed (${reason})`;
+
+    warnings.push(
+      isTimeout
+        ? `deterministic synthesis — LLM synthesis timed out after ${Math.round(synthElapsed / 1000)}s.`
+        : `deterministic synthesis — Agent remediation_synthesizer failed: ${reason}.`
+    );
+
+    agentStatuses.remediation_synthesizer = {
+      status: isTimeout ? "timed_out" : "fallback",
+      elapsedMs: synthElapsed,
+      issueCount: 0,
+      error: reason,
+    };
+
+    const executionMeta: ReportExecutionMeta = {
+      modelUsed: input.cfg.modelId,
+      synthesisMode,
+      synthesisReason,
+      totalTokens: totalUsage.totalTokens,
+      durationMs: Date.now() - orchestratorStart,
+      agentStatuses,
+    };
+
+    report = buildFallbackReport({
+      agentOutputs,
+      warnings,
+      baseline,
+      crawl: input.crawl,
+      executionMeta,
+      summaryNote: isTimeout
+        ? "Completed using deterministic synthesis (LLM synthesis timed out). Scores reflect deterministic crawl, raw-HTML vs rendered-DOM checks, and completed specialist findings."
+        : "Completed using deterministic synthesis fallback. Scores reflect deterministic crawl, raw-HTML vs rendered-DOM checks, and completed specialist findings.",
+    });
+
     input.onEvent({
       type: "agent_finished",
       agent: "remediation_synthesizer",
+      status: isTimeout ? "timed_out" : "fallback",
+      elapsedMs: synthElapsed,
       score: report.overallScore,
       issueCount: report.issues.length,
+      error: synthesisReason,
     });
   }
 

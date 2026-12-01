@@ -37,6 +37,7 @@ type AuditRunnerBarProps = {
   onCancel: () => void;
   onOpenSettings: () => void;
   settings: LocalProviderSettings;
+  settingsReady?: boolean;
   defaultEnvProvider: DefaultEnvProviderInfo | null;
   completedAudit: AuditDetail | null;
 };
@@ -64,6 +65,7 @@ export function AuditRunnerBar({
   onCancel,
   onOpenSettings,
   settings,
+  settingsReady = true,
   defaultEnvProvider,
   completedAudit,
 }: AuditRunnerBarProps) {
@@ -74,11 +76,13 @@ export function AuditRunnerBar({
         settings.apiKey.trim() &&
         settings.modelId.trim())
   );
-  const modelLabel = hasCustomLlm
-    ? settings.modelId || "AI enabled"
-    : defaultEnvProvider?.configured
-      ? `Default: ${defaultEnvProvider.modelId}`
-      : "Rules only";
+  const modelLabel = !settingsReady
+    ? "Loading…"
+    : hasCustomLlm
+      ? settings.modelId || "AI enabled"
+      : defaultEnvProvider?.configured
+        ? `Default: ${defaultEnvProvider.modelId}`
+        : "Rules only";
 
   return (
     <div className="no-print space-y-3">

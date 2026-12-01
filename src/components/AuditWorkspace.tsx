@@ -32,6 +32,7 @@ import {
   type DefaultEnvProviderInfo,
   type LocalProviderSettings,
   type PreviousAudit,
+  type ProviderPublic,
 } from "@/lib/api";
 import { AuditHistoryDrawer } from "@/components/AuditHistoryDrawer";
 import { AuditRunnerBar } from "@/components/AuditRunnerBar";
@@ -39,7 +40,10 @@ import { BrandLogo } from "@/components/BrandLogo";
 import { GeneratedAssetsTab } from "@/components/GeneratedAssetsTab";
 import { IssuesExplorer } from "@/components/IssuesExplorer";
 import {
+  INITIAL_AGENT_MAP,
   LiveProgressPanel,
+  type LiveAgentKey,
+  type LiveAgentMap,
   type ProgressLogEntry,
 } from "@/components/LiveProgressPanel";
 import { PagesInspectorTable } from "@/components/PagesInspectorTable";
@@ -101,18 +105,124 @@ const AUDIT_PILLARS = [
   },
 ] as const;
 
+type StoredEvent = {
+  id: number;
+  eventType: string;
+  payload: unknown;
+  createdAt: string;
+};
+
+const AGENT_KEYS = new Set<LiveAgentKey>([
+  "technical",
+  "onpage_eeat",
+  "schema_geo",
+  "remediation_synthesizer",
+]);
+
+function applyAgentPayload(
+  prev: LiveAgentMap,
+  payload: {
+    agent?: string;
+    status?: string;
+    deadlineMs?: number;
+    elapsedMs?: number;
+    issueCount?: number;
+  },
+  eventTsMs: number
+): LiveAgentMap {
+  if (!payload.agent || !AGENT_KEYS.has(payload.agent as LiveAgentKey)) {
+    return prev;
+  }
+  const key = payload.agent as LiveAgentKey;
+  const cur = prev[key];
+  const nextStatus =
+    (payload.status as LiveAgentMap[LiveAgentKey]["status"] | undefined) ??
+    (cur.status === "pending" ? "running" : cur.status);
+  return {
+    ...prev,
+    [key]: {
+      ...cur,
+      status: nextStatus,
+      startedAtMs: cur.startedAtMs ?? eventTsMs,
+      ...(typeof payload.deadlineMs === "number"
+        ? { deadlineMs: payload.deadlineMs }
+        : {}),
+      ...(typeof payload.elapsedMs === "number"
+        ? { elapsedMs: payload.elapsedMs }
+        : {}),
+      ...(typeof payload.issueCount === "number"
+        ? { issueCount: payload.issueCount }
+        : {}),
+    },
+  };
+}
+
+function hydrateFromStoredEvents(events: StoredEvent[]): {
+  logs: ProgressLogEntry[];
+  agents: LiveAgentMap;
+} {
+  const logs: ProgressLogEntry[] = [];
+  let agents: LiveAgentMap = { ...INITIAL_AGENT_MAP };
+
+  for (const evt of events) {
+    const tsMs = Date.parse(evt.createdAt) || Date.now();
+    const ts = new Date(tsMs).toLocaleTimeString([], {
+      hour12: false,
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+    });
+    const p = (evt.payload ?? {}) as Record<string, unknown>;
+
+    if (evt.eventType === "stage" && typeof p.currentStage === "string") {
+      logs.push({ id: `hist-${evt.id}`, ts, kind: "stage", text: p.currentStage });
+    } else if (evt.eventType === "page_crawled" && typeof p.url === "string") {
+      logs.push({
+        id: `hist-${evt.id}`,
+        ts,
+        kind: "page_crawled",
+        text: `[${String(p.status ?? "ERR")}] ${p.url} (${String(p.loadTimeMs ?? 0)} ms)`,
+      });
+    } else if (evt.eventType === "agent_update") {
+      agents = applyAgentPayload(
+        agents,
+        p as Parameters<typeof applyAgentPayload>[1],
+        tsMs
+      );
+      if (typeof p.message === "string") {
+        logs.push({
+          id: `hist-${evt.id}`,
+          ts,
+          kind: "agent_update",
+          text: p.message,
+        });
+      }
+    } else if (evt.eventType === "error" && typeof p.message === "string") {
+      logs.push({ id: `hist-${evt.id}`, ts, kind: "error", text: p.message });
+    }
+  }
+
+  return {
+    logs: logs.length > MAX_LOG_LINES ? logs.slice(logs.length - MAX_LOG_LINES) : logs,
+    agents,
+  };
+}
+
 export function AuditWorkspace({
   initialAuditId,
+  initialDefaultEnvProvider = null,
 }: {
   initialAuditId?: string;
+  initialDefaultEnvProvider?: DefaultEnvProviderInfo | null;
 }) {
   const router = useRouter();
 
   const [settings, setSettings] = useState<LocalProviderSettings>(
     DEFAULT_PROVIDER_SETTINGS
   );
+  const [settingsReady, setSettingsReady] = useState(false);
   const [defaultEnvProvider, setDefaultEnvProvider] =
-    useState<DefaultEnvProviderInfo | null>(null);
+    useState<DefaultEnvProviderInfo | null>(initialDefaultEnvProvider);
   const [targetUrl, setTargetUrl] = useState("");
   const [maxPages, setMaxPages] = useState(10);
   const [maxDepth, setMaxDepth] = useState(3);
@@ -129,6 +239,7 @@ export function AuditWorkspace({
   );
   const [reconnecting, setReconnecting] = useState(false);
   const [logs, setLogs] = useState<ProgressLogEntry[]>([]);
+  const [agents, setAgents] = useState<LiveAgentMap>(INITIAL_AGENT_MAP);
 
   const [audit, setAudit] = useState<AuditDetail | null>(null);
   const [previous, setPrevious] = useState<PreviousAudit>(null);
@@ -231,8 +342,10 @@ export function AuditWorkspace({
             currentStage?: string;
           };
           if (data.status) setPhase(data.status);
-          if (typeof data.progressPct === "number")
-            setProgressPct(data.progressPct);
+          if (typeof data.progressPct === "number") {
+            const pct = data.progressPct;
+            setProgressPct((prev) => Math.max(prev, pct));
+          }
           if (data.currentStage) {
             setCurrentStage(data.currentStage);
             appendLog("stage", data.currentStage);
@@ -250,8 +363,10 @@ export function AuditWorkspace({
             loadTimeMs: number;
             progressPct?: number;
           };
-          if (typeof data.progressPct === "number")
-            setProgressPct(data.progressPct);
+          if (typeof data.progressPct === "number") {
+            const pct = data.progressPct;
+            setProgressPct((prev) => Math.max(prev, pct));
+          }
           appendLog(
             "page_crawled",
             `[${data.status ?? "ERR"}] ${data.url} (${data.loadTimeMs} ms)`
@@ -265,8 +380,13 @@ export function AuditWorkspace({
         try {
           const data = JSON.parse(e.data) as {
             agent?: string;
+            status?: string;
+            deadlineMs?: number;
+            elapsedMs?: number;
+            issueCount?: number;
             message?: string;
           };
+          setAgents((prev) => applyAgentPayload(prev, data, Date.now()));
           if (data.message) {
             appendLog("agent_update", data.message);
           }
@@ -307,20 +427,51 @@ export function AuditWorkspace({
     [appendLog, closeStream, fetchCompletedAudit]
   );
 
-  // Load settings & env provider info once on mount
+  // Load settings & env provider info once on mount; clear stale saved providerId if removed
   useEffect(() => {
     const loaded = loadLocalProviderSettings();
     setSettings(loaded);
     setMaxPages(loaded.maxPages);
     setMaxDepth(loaded.maxDepth);
 
-    apiFetch<{ defaultEnvProvider?: DefaultEnvProviderInfo }>("/api/providers")
+    apiFetch<{
+      providers?: ProviderPublic[];
+      defaultEnvProvider?: DefaultEnvProviderInfo;
+    }>("/api/providers")
       .then((res) => {
         if (res.defaultEnvProvider) {
           setDefaultEnvProvider(res.defaultEnvProvider);
         }
+        if (loaded.providerId && Array.isArray(res.providers)) {
+          const matched = res.providers.find((p) => p.id === loaded.providerId);
+          if (!matched) {
+            const cleaned: LocalProviderSettings = {
+              ...loaded,
+              providerId: undefined,
+              presetName: undefined,
+              apiKeyPreview: undefined,
+              baseUrl: "",
+              apiKey: "",
+              modelId: "",
+            };
+            setSettings(cleaned);
+            saveLocalProviderSettings(cleaned);
+          } else if (matched.modelId !== loaded.modelId) {
+            const synced: LocalProviderSettings = {
+              ...loaded,
+              modelId: matched.modelId,
+              baseUrl: matched.baseUrl,
+              presetName: matched.name,
+            };
+            setSettings(synced);
+            saveLocalProviderSettings(synced);
+          }
+        }
       })
-      .catch(() => {});
+      .catch(() => {})
+      .finally(() => {
+        setSettingsReady(true);
+      });
   }, []);
 
   // Load route-specific audit (for /{id}) or home recent audits (for /)
@@ -328,6 +479,7 @@ export function AuditWorkspace({
     closeStream();
     setErrorBanner(null);
     setLogs([]);
+    setAgents(INITIAL_AGENT_MAP);
     void loadRecentAudits();
 
     if (!initialAuditId) {
@@ -349,9 +501,12 @@ export function AuditWorkspace({
     setPhase("connecting");
     setCurrentStage("Loading audit…");
 
-    apiFetch<{ audit: AuditDetail; previous: PreviousAudit }>(
-      `/api/audits/${initialAuditId}`
-    )
+    apiFetch<{
+      audit: AuditDetail;
+      previous: PreviousAudit;
+      recentEvents?: StoredEvent[];
+      latestEventId?: number;
+    }>(`/api/audits/${initialAuditId}`)
       .then((res) => {
         if (cancelled) return;
         const st = res.audit.status;
@@ -360,8 +515,17 @@ export function AuditWorkspace({
         setCurrentStage(res.audit.currentStage);
 
         if (st === "queued" || st === "crawling" || st === "analyzing") {
+          if (Array.isArray(res.recentEvents) && res.recentEvents.length > 0) {
+            const hydrated = hydrateFromStoredEvents(res.recentEvents);
+            setLogs(hydrated.logs);
+            setAgents(hydrated.agents);
+          }
           setPhase(st);
-          attachStream(initialAuditId, `/api/audits/${initialAuditId}/stream`);
+          const cursor = res.latestEventId ?? 0;
+          attachStream(
+            initialAuditId,
+            `/api/audits/${initialAuditId}/stream?lastEventId=${cursor}`
+          );
         } else {
           saveActiveAuditId(null);
           setAudit(res.audit);
@@ -400,11 +564,13 @@ export function AuditWorkspace({
         settings.modelId.trim())
   );
   const hasLlm = hasCustomLlm || Boolean(defaultEnvProvider?.configured);
-  const headerModelLabel = hasCustomLlm
-    ? settings.modelId || "AI Configured"
-    : defaultEnvProvider?.configured
-      ? `Default: ${defaultEnvProvider.modelId}`
-      : "Rules only";
+  const headerModelLabel = !settingsReady
+    ? "Loading…"
+    : hasCustomLlm
+      ? settings.modelId || "AI Configured"
+      : defaultEnvProvider?.configured
+        ? `Default: ${defaultEnvProvider.modelId}`
+        : "Rules only";
 
   const handleApplySettings = (next: LocalProviderSettings) => {
     setSettings(next);
@@ -418,6 +584,7 @@ export function AuditWorkspace({
     setAudit(null);
     setPrevious(null);
     setLogs([]);
+    setAgents(INITIAL_AGENT_MAP);
     setProgressPct(0);
     setCurrentStage("Starting audit…");
     setPhase("connecting");
@@ -454,6 +621,10 @@ export function AuditWorkspace({
               maxDepth,
               userAgentType: settings.userAgentType,
               respectRobotsTxt: settings.respectRobotsTxt,
+            },
+            timeouts: {
+              agentTimeoutSec: settings.agentTimeoutSec,
+              synthesizerTimeoutSec: settings.synthesizerTimeoutSec,
             },
           }),
         }
@@ -574,6 +745,7 @@ export function AuditWorkspace({
               onCancel={handleCancel}
               onOpenSettings={() => setSettingsOpen(true)}
               settings={settings}
+              settingsReady={settingsReady}
               defaultEnvProvider={defaultEnvProvider}
               completedAudit={audit}
             />
@@ -601,15 +773,21 @@ export function AuditWorkspace({
           </div>
         )}
 
-        {/* Live Progress */}
-        {isRunning && (
+        {/* Live Progress (wait for initialAuditId fetch before rendering stepper so reloads jump directly to stored progressPct) */}
+        {isRunning && !(initialAuditId && phase === "connecting") && (
           <LiveProgressPanel
             status={phase}
             progressPct={progressPct}
             currentStage={currentStage}
             reconnecting={reconnecting}
             logs={logs}
+            agents={agents}
           />
+        )}
+        {initialAuditId && phase === "connecting" && (
+          <Card className="p-6 text-sm text-slate-600">
+            Resuming audit telemetry…
+          </Card>
         )}
 
         {/* Completed Report Workspace */}

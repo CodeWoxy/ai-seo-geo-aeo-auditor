@@ -8,6 +8,10 @@
 import type { Browser } from "playwright";
 import { guardUrl } from "@/security/urlGuard";
 import {
+  evaluateRobotsPath,
+  uaTypeToRobotsBot,
+} from "@/security/robotsParser";
+import {
   checkDomainManifests,
   type CheckDomainManifestsResult,
 } from "@/tools/checkDomainManifests";
@@ -24,6 +28,13 @@ export type CrawlOptions = {
   userAgentType: "desktop" | "mobile_bot" | "ai_bot";
   respectRobotsTxt: boolean;
   onPageCrawled: (page: CrawledPage, index: number) => void;
+  onRobotsChecked?: (info: {
+    allowed: boolean;
+    bot: string;
+    matchedRule: string | null;
+    rawExcerpt: string;
+    botRules: Record<string, string>;
+  }) => void;
   shouldAbort: () => boolean;
 };
 
@@ -41,6 +52,7 @@ export type CrawlResult = {
     pagesCrawled: number;
     durationMs: number;
     truncated: boolean;
+    robotsSkippedUrls?: string[];
     errors: string[];
   };
 };
@@ -86,24 +98,16 @@ function getPathDepth(rawUrl: string): number {
   }
 }
 
-function isUaBlockedByRobots(
+function isUrlAllowedByManifestRobots(
   manifests: CheckDomainManifestsResult,
-  uaType: CrawlOptions["userAgentType"]
-): { blocked: boolean; bot: string } {
-  const rules = manifests.robotsTxt.botRules;
-  if (uaType === "ai_bot") {
-    if (rules["gptbot"] === "blocked") return { blocked: true, bot: "GPTBot" };
-    if (rules["oai-searchbot"] === "blocked") return { blocked: true, bot: "OAI-SearchBot" };
-    if (rules["*"] === "blocked") return { blocked: true, bot: "*" };
-    return { blocked: false, bot: "GPTBot" };
+  uaType: CrawlOptions["userAgentType"],
+  targetUrl: string
+): { allowed: boolean; bot: string; matchedRule: string | null } {
+  const bot = uaTypeToRobotsBot(uaType);
+  if (!manifests.robotsTxt.exists) {
+    return { allowed: true, bot, matchedRule: null };
   }
-  if (uaType === "mobile_bot") {
-    if (rules["googlebot"] === "blocked") return { blocked: true, bot: "Googlebot" };
-    if (rules["*"] === "blocked") return { blocked: true, bot: "*" };
-    return { blocked: false, bot: "Googlebot" };
-  }
-  if (rules["*"] === "blocked") return { blocked: true, bot: "*" };
-  return { blocked: false, bot: "*" };
+  return evaluateRobotsPath(manifests.robotsTxt.groups ?? [], bot, targetUrl);
 }
 
 // ─── Main Crawl Engine ─────────────────────────────────────────────────────────
@@ -127,19 +131,46 @@ export async function runCrawl(
   // Phase A — domain probes
   const manifests = await checkDomainManifests({ origin: targetOrigin });
 
-  if (opts.respectRobotsTxt && manifests.robotsTxt.exists) {
-    const check = isUaBlockedByRobots(manifests, opts.userAgentType);
-    if (check.blocked) {
-      throw new CrawlBlockedError(
-        `Crawl aborted: robots.txt at ${targetOrigin}/robots.txt disallows "/" for ${check.bot}.`
-      );
+  const startRobotsCheck = isUrlAllowedByManifestRobots(
+    manifests,
+    opts.userAgentType,
+    normalizedStart
+  );
+  if (manifests.robotsTxt.exists) {
+    console.info("[crawlEngine] robots.txt check", {
+      targetOrigin,
+      respectRobotsTxt: opts.respectRobotsTxt,
+      uaType: opts.userAgentType,
+      bot: startRobotsCheck.bot,
+      allowed: startRobotsCheck.allowed,
+      matchedRule: startRobotsCheck.matchedRule,
+      botRules: manifests.robotsTxt.botRules,
+      rawExcerpt: manifests.robotsTxt.rawExcerpt.slice(0, 400),
+    });
+    try {
+      opts.onRobotsChecked?.({
+        allowed: startRobotsCheck.allowed,
+        bot: startRobotsCheck.bot,
+        matchedRule: startRobotsCheck.matchedRule,
+        rawExcerpt: manifests.robotsTxt.rawExcerpt,
+        botRules: manifests.robotsTxt.botRules,
+      });
+    } catch {
+      // ignore logging callback errors
     }
   }
 
-  // Seed queue: start URL + shallowest sitemap URLs (same-host only)
+  if (opts.respectRobotsTxt && manifests.robotsTxt.exists && !startRobotsCheck.allowed) {
+    throw new CrawlBlockedError(
+      `Crawl aborted: robots.txt at ${targetOrigin}/robots.txt disallows "${startParsed.pathname || "/"}" for ${startRobotsCheck.bot} (${startRobotsCheck.matchedRule ?? "Disallow: /"}).`
+    );
+  }
+
+  // Seed queue: start URL + shallowest sitemap URLs (same-host only, respecting robots.txt paths)
   type QueueItem = { url: string; depth: number };
   const queue: QueueItem[] = [{ url: normalizedStart, depth: 0 }];
   const seen = new Set<string>([normalizedStart]);
+  const robotsSkippedUrls = new Set<string>();
 
   const sitemapCandidates = (manifests.sitemapXml.sampleUrls ?? [])
     .filter((u) => {
@@ -158,10 +189,17 @@ export async function runCrawl(
     .slice(0, maxPages);
 
   for (const cand of sitemapCandidates) {
-    if (!seen.has(cand.url)) {
-      seen.add(cand.url);
-      queue.push({ url: cand.url, depth: 1 });
+    if (seen.has(cand.url)) continue;
+    if (opts.respectRobotsTxt && manifests.robotsTxt.exists) {
+      const check = isUrlAllowedByManifestRobots(manifests, opts.userAgentType, cand.url);
+      if (!check.allowed) {
+        seen.add(cand.url);
+        robotsSkippedUrls.add(cand.url);
+        continue;
+      }
     }
+    seen.add(cand.url);
+    queue.push({ url: cand.url, depth: 1 });
   }
 
   // Crawl state
@@ -246,6 +284,17 @@ export async function runCrawl(
             const normLink = normalizeCrawlUrl(rawLink);
             if (!seen.has(normLink)) {
               seen.add(normLink);
+              if (opts.respectRobotsTxt && manifests.robotsTxt.exists) {
+                const check = isUrlAllowedByManifestRobots(
+                  manifests,
+                  opts.userAgentType,
+                  normLink
+                );
+                if (!check.allowed) {
+                  robotsSkippedUrls.add(normLink);
+                  continue;
+                }
+              }
               queue.push({ url: normLink, depth: item.depth + 1 });
             }
           } catch {
@@ -336,6 +385,7 @@ export async function runCrawl(
       pagesCrawled: pages.length,
       durationMs: Date.now() - startTime,
       truncated,
+      robotsSkippedUrls: Array.from(robotsSkippedUrls),
       errors,
     },
   };

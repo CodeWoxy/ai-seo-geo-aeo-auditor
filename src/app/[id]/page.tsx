@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import { AuditWorkspace } from "@/components/AuditWorkspace";
+import { getDefaultEnvProviderInfo } from "@/llm/defaultConfig";
 
 export async function generateMetadata({
   params,
@@ -25,5 +26,11 @@ export default async function AuditDetailPage({
   params: Promise<{ id: string }>;
 }) {
   const { id } = await params;
-  return <AuditWorkspace initialAuditId={id} />;
+  const defaultEnvProvider = getDefaultEnvProviderInfo();
+  return (
+    <AuditWorkspace
+      initialAuditId={id}
+      initialDefaultEnvProvider={defaultEnvProvider}
+    />
+  );
 }

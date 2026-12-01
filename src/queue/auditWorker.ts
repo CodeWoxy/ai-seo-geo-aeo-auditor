@@ -13,7 +13,10 @@ import {
 } from "@/db";
 import type { AuditStatus } from "@/db/schema";
 import { runCrawl, type CrawlOptions } from "@/crawler/crawlEngine";
-import { computeDeterministicFindings } from "@/crawler/deterministicRules";
+import {
+  computeDeterministicBaseline,
+  computeDeterministicFindings,
+} from "@/crawler/deterministicRules";
 import { buildTelemetryContext } from "@/crawler/telemetry";
 import type { LlmConfig } from "@/llm/client";
 import {
@@ -36,6 +39,10 @@ export type AuditJob = {
   crawlOptions: WorkerCrawlOptions;
   llm: LlmConfig | null;
   modelUsed: string | null;
+  timeouts?: {
+    agentTimeoutMs?: number;
+    synthesizerTimeoutMs?: number;
+  };
 };
 
 // ─── Secret Redaction ──────────────────────────────────────────────────────────
@@ -156,7 +163,7 @@ function setStage(
 // ─── Job Runner ────────────────────────────────────────────────────────────────
 
 async function runJob(job: AuditJob): Promise<void> {
-  const { auditId, targetUrl, crawlOptions, llm, modelUsed } = job;
+  const { auditId, targetUrl, crawlOptions, llm, modelUsed, timeouts } = job;
   const startTime = Date.now();
   let pagesCrawled = 0;
   let totalTokens = 0;
@@ -182,6 +189,18 @@ async function runJob(job: AuditJob): Promise<void> {
         userAgentType: crawlOptions.userAgentType ?? "desktop",
         respectRobotsTxt: crawlOptions.respectRobotsTxt ?? true,
         shouldAbort,
+        onRobotsChecked: (info) => {
+          const excerptOneLine = info.rawExcerpt.replace(/\s+/g, " ").trim().slice(0, 140);
+          emit(auditId, "stage", {
+            status: "crawling",
+            progressPct: 3,
+            currentStage: `robots.txt checked (${info.bot}: ${info.allowed ? "allowed" : "blocked"}${info.matchedRule ? `, ${info.matchedRule}` : ""})`,
+          });
+          emit(auditId, "agent_update", {
+            agent: "robots",
+            message: `robots.txt [${info.bot}=${info.allowed ? "allowed" : "blocked"}] rules=${JSON.stringify(info.botRules)} raw="${excerptOneLine}"`,
+          });
+        },
         onPageCrawled: (page, index) => {
           pagesCrawled = index + 1;
           const progressPct = Math.min(
@@ -223,7 +242,7 @@ async function runJob(job: AuditJob): Promise<void> {
       auditId,
       "analyzing",
       62,
-      "Running deterministic SEO & GEO checks",
+      "Running deterministic SEO, raw HTML & GEO checks",
       pagesCrawled
     );
     const findings = await computeDeterministicFindings(crawl);
@@ -243,8 +262,24 @@ async function runJob(job: AuditJob): Promise<void> {
         90,
         "Computing deterministic score (no LLM provider configured)"
       );
+      const baseline = computeDeterministicBaseline(crawl, findings);
       report = buildFallbackReport({
         agentOutputs: {},
+        baseline,
+        crawl,
+        executionMeta: {
+          modelUsed: null,
+          synthesisMode: "deterministic_only",
+          synthesisReason: "No LLM provider configured",
+          totalTokens: 0,
+          durationMs: Date.now() - startTime,
+          agentStatuses: {
+            technical: { status: "skipped", elapsedMs: 0, issueCount: 0 },
+            onpage_eeat: { status: "skipped", elapsedMs: 0, issueCount: 0 },
+            schema_geo: { status: "skipped", elapsedMs: 0, issueCount: 0 },
+            remediation_synthesizer: { status: "skipped", elapsedMs: 0, issueCount: 0 },
+          },
+        },
         warnings: [
           "No LLM provider was configured for this audit; deterministic checks completed without AI agent analysis.",
         ],
@@ -259,38 +294,61 @@ async function runJob(job: AuditJob): Promise<void> {
         crawl,
         cfg: llm,
         browser,
+        agentTimeoutMs: timeouts?.agentTimeoutMs,
+        synthesizerTimeoutMs: timeouts?.synthesizerTimeoutMs,
         shouldAbort,
         onEvent: (evt) => {
           if (evt.type === "usage") {
             totalTokens += evt.tokens;
           } else if (evt.type === "agent_started") {
             if (evt.agent === "remediation_synthesizer") {
-              setStage(auditId, "analyzing", 95, "Scoring & synthesis");
-            } else {
-              emit(auditId, "agent_update", {
-                agent: evt.agent,
-                message: `Agent ${evt.agent} started`,
-              });
+              setStage(
+                auditId,
+                "analyzing",
+                95,
+                `Scoring & synthesis (deadline ${Math.round(evt.deadlineMs / 1000)}s)`
+              );
             }
+            emit(auditId, "agent_update", {
+              agent: evt.agent,
+              status: "running",
+              deadlineMs: evt.deadlineMs,
+              message: `Agent ${evt.agent} started (deadline ${Math.round(evt.deadlineMs / 1000)}s)`,
+            });
           } else if (evt.type === "agent_update") {
             emit(auditId, "agent_update", {
               agent: evt.agent,
+              status: "running",
               message: redact(evt.message),
             });
           } else if (evt.type === "agent_finished") {
+            const elapsedSec = (evt.elapsedMs / 1000).toFixed(1);
             if (evt.agent !== "remediation_synthesizer") {
               specialistDone++;
               const pct = 65 + Math.round((specialistDone / 3) * 28); // 65 -> 93%
+              const statusText =
+                evt.status === "done"
+                  ? `Agent ${evt.agent} done (${elapsedSec}s)`
+                  : evt.status === "timed_out"
+                    ? `Agent ${evt.agent} timed out (${elapsedSec}s)`
+                    : `Agent ${evt.agent} unavailable (${elapsedSec}s)`;
               updateAuditProgress(auditId, {
                 progressPct: pct,
-                currentStage: `Agent ${evt.agent} finished`,
+                currentStage: statusText,
               });
             }
             emit(auditId, "agent_update", {
               agent: evt.agent,
+              status: evt.status,
+              elapsedMs: evt.elapsedMs,
               score: evt.score,
               issueCount: evt.issueCount,
-              message: `Agent ${evt.agent} finished (${evt.issueCount} issues)`,
+              message:
+                evt.status === "done"
+                  ? `Agent ${evt.agent} done in ${elapsedSec}s (${evt.issueCount} issues)`
+                  : evt.status === "timed_out"
+                    ? `Agent ${evt.agent} timed out after ${elapsedSec}s — fallback applied`
+                    : `Agent ${evt.agent} ${evt.status} after ${elapsedSec}s`,
             });
           }
         },
@@ -301,6 +359,11 @@ async function runJob(job: AuditJob): Promise<void> {
     }
 
     const durationMs = Date.now() - startTime;
+    if (report.executionMeta) {
+      report.executionMeta.durationMs = durationMs;
+      report.executionMeta.modelUsed = modelUsed;
+      report.executionMeta.totalTokens = totalTokens;
+    }
 
     updateAuditProgress(auditId, {
       progressPct: 100,

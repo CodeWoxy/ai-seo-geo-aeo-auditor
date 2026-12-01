@@ -5,6 +5,7 @@
  */
 
 import type { FinalReport, IssueDraft, Severity } from "@/skills/contracts";
+import type { RawHtmlSnapshot } from "@/tools/inspectRawHtml";
 
 export type AuditStatus =
   | "queued"
@@ -72,6 +73,8 @@ export type CrawledPageTelemetry = {
   viewport: string | null;
   lang: string | null;
   charset: string | null;
+  ogTags?: Record<string, string>;
+  twitterTags?: Record<string, string>;
   headings: { level: number; text: string }[];
   hierarchySkips: string[];
   wordCount: number;
@@ -93,6 +96,7 @@ export type CrawledPageTelemetry = {
     externalLinkUrls?: string[];
   };
   jsonLdBlocks: unknown[];
+  rawHtml?: RawHtmlSnapshot;
   inboundInternalLinks: number;
   clickDepth: number;
   error?: string;
@@ -129,6 +133,8 @@ export type LocalProviderSettings = {
   maxDepth: number;
   userAgentType: "desktop" | "mobile_bot" | "ai_bot";
   respectRobotsTxt: boolean;
+  agentTimeoutSec: number;
+  synthesizerTimeoutSec: number;
 };
 
 export type TestConnectionResponse =
@@ -199,6 +205,8 @@ export const DEFAULT_PROVIDER_SETTINGS: LocalProviderSettings = {
   maxDepth: 3,
   userAgentType: "desktop",
   respectRobotsTxt: true,
+  agentTimeoutSec: 180,
+  synthesizerTimeoutSec: 120,
 };
 
 export function loadLocalProviderSettings(): LocalProviderSettings {

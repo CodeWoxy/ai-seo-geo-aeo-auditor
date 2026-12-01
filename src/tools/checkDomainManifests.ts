@@ -6,6 +6,11 @@
 
 import { z } from "zod";
 import { guardUrl } from "@/security/urlGuard";
+import {
+  parseRobotsTxt,
+  type BotVerdict,
+  type RobotsGroup,
+} from "@/security/robotsParser";
 
 // ─── Zod schema (input validation) ────────────────────────────────────────────
 
@@ -22,8 +27,6 @@ export type CheckDomainManifestsArgs = z.infer<
 
 // ─── Output types ──────────────────────────────────────────────────────────────
 
-type BotVerdict = "allowed" | "blocked" | "unknown";
-
 export interface OriginHeaders {
   status: number | null;
   ttfbMs: number | null;
@@ -34,11 +37,22 @@ export interface OriginHeaders {
   cacheControl: string | null;
 }
 
+export interface HttpRedirectProbe {
+  checkedUrl: string;
+  status: number | null;
+  location: string | null;
+  redirectsToHttps: boolean;
+  isPermanent: boolean;
+  error?: string;
+}
+
 export interface RobotsTxtResult {
   exists: boolean;
   status: number | null;
   rawExcerpt: string;
   botRules: Record<string, BotVerdict>;
+  disallowedPaths?: Record<string, string[]>;
+  groups?: RobotsGroup[];
   declaredSitemaps: string[];
   parseErrors: string[];
 }
@@ -68,6 +82,7 @@ export interface LlmsFullTxtResult {
 
 export interface CheckDomainManifestsResult {
   originHeaders: OriginHeaders;
+  httpRedirect?: HttpRedirectProbe;
   robotsTxt: RobotsTxtResult;
   sitemapXml: SitemapXmlResult;
   llmsTxt: LlmsTxtResult;
@@ -76,17 +91,6 @@ export interface CheckDomainManifestsResult {
 }
 
 // ─── Constants ─────────────────────────────────────────────────────────────────
-
-const BOTS_TO_TRACK = [
-  "googlebot",
-  "oai-searchbot",
-  "gptbot",
-  "claudebot",
-  "claude-searchbot",
-  "perplexitybot",
-  "google-extended",
-  "*",
-];
 
 const TIMEOUT_MS = 10_000;
 const EXCERPT_MAX = 1_500;
@@ -120,81 +124,6 @@ async function fetchWithTimeout(
   } finally {
     clearTimeout(timer);
   }
-}
-
-// ─── robots.txt parser ─────────────────────────────────────────────────────────
-
-function parseRobotsTxt(raw: string): {
-  botRules: Record<string, BotVerdict>;
-  declaredSitemaps: string[];
-  parseErrors: string[];
-} {
-  const botRules: Record<string, BotVerdict> = {};
-  const declaredSitemaps: string[] = [];
-  const parseErrors: string[] = [];
-
-  // Groups: [{ agents: string[], rules: string[] }]
-  type Group = { agents: string[]; disallow: string[]; allow: string[] };
-  const groups: Group[] = [];
-  let current: Group | null = null;
-
-  for (const rawLine of raw.split(/\r?\n/)) {
-    const line = rawLine.split("#")[0].trim();
-    if (!line) {
-      current = null;
-      continue;
-    }
-
-    const colonIdx = line.indexOf(":");
-    if (colonIdx === -1) continue;
-
-    const directive = line.slice(0, colonIdx).trim().toLowerCase();
-    const value = line.slice(colonIdx + 1).trim();
-
-    if (directive === "user-agent") {
-      if (!current || current.agents.length === 0) {
-        current = { agents: [], disallow: [], allow: [] };
-        groups.push(current);
-      }
-      current.agents.push(value.toLowerCase());
-    } else if (directive === "disallow") {
-      if (current) current.disallow.push(value);
-    } else if (directive === "allow") {
-      if (current) current.allow.push(value);
-    } else if (directive === "sitemap") {
-      if (value) declaredSitemaps.push(value);
-    }
-  }
-
-  // Compute verdict per tracked bot
-  for (const bot of BOTS_TO_TRACK) {
-    // Find most-specific group matching this bot (exact match > wildcard)
-    const exactGroup = groups.find((g) => g.agents.includes(bot));
-    const wildcardGroup = groups.find((g) => g.agents.includes("*"));
-    const group = exactGroup ?? wildcardGroup;
-
-    if (!group) {
-      botRules[bot] = "unknown";
-      continue;
-    }
-
-    // "Disallow: /" blocks root access
-    const isBlocked = group.disallow.some((r) => r === "/" || r === "");
-    // Check if there's an explicit allow that overrides
-    const isExplicitlyAllowed = group.allow.some(
-      (r) => r === "/" || r === ""
-    );
-
-    if (isBlocked && !isExplicitlyAllowed) {
-      botRules[bot] = "blocked";
-    } else if (!isBlocked) {
-      botRules[bot] = "allowed";
-    } else {
-      botRules[bot] = "unknown";
-    }
-  }
-
-  return { botRules, declaredSitemaps, parseErrors };
 }
 
 // ─── sitemap.xml parser ────────────────────────────────────────────────────────
@@ -280,6 +209,94 @@ async function parseSitemap(
   };
 }
 
+// ─── HTTP->HTTPS Redirect Probe ───────────────────────────────────────────────
+
+async function probeHttpRedirect(baseUrl: string): Promise<HttpRedirectProbe> {
+  let httpUrl: string;
+  try {
+    const u = new URL(baseUrl);
+    if (u.port && u.port !== "80" && u.port !== "443") {
+      return {
+        checkedUrl: baseUrl,
+        status: null,
+        location: null,
+        redirectsToHttps: u.protocol === "https:",
+        isPermanent: false,
+      };
+    }
+    httpUrl = `http://${u.hostname}/`;
+  } catch {
+    return {
+      checkedUrl: baseUrl,
+      status: null,
+      location: null,
+      redirectsToHttps: false,
+      isPermanent: false,
+      error: "Invalid origin URL",
+    };
+  }
+
+  try {
+    await guardUrl(httpUrl);
+  } catch (err: unknown) {
+    return {
+      checkedUrl: httpUrl,
+      status: null,
+      location: null,
+      redirectsToHttps: false,
+      isPermanent: false,
+      error: err instanceof Error ? err.message : "HTTP probe blocked by guard",
+    };
+  }
+
+  let fetched = await fetchWithTimeout(httpUrl, {
+    method: "HEAD",
+    redirect: "manual",
+  });
+  if (
+    "error" in fetched ||
+    ("res" in fetched && fetched.res.status === 405)
+  ) {
+    fetched = await fetchWithTimeout(httpUrl, {
+      method: "GET",
+      redirect: "manual",
+    });
+  }
+
+  if ("error" in fetched) {
+    return {
+      checkedUrl: httpUrl,
+      status: null,
+      location: null,
+      redirectsToHttps: false,
+      isPermanent: false,
+      error: fetched.error,
+    };
+  }
+
+  const { res } = fetched;
+  const status = res.status;
+  const location = res.headers.get("location");
+  let redirectsToHttps = false;
+  if (status >= 300 && status < 400 && location) {
+    try {
+      const resolved = new URL(location, httpUrl);
+      redirectsToHttps = resolved.protocol === "https:";
+    } catch {
+      redirectsToHttps = location.toLowerCase().startsWith("https://");
+    }
+  }
+  const isPermanent = redirectsToHttps && (status === 301 || status === 308);
+
+  return {
+    checkedUrl: httpUrl,
+    status,
+    location,
+    redirectsToHttps,
+    isPermanent,
+  };
+}
+
 // ─── Main tool function ────────────────────────────────────────────────────────
 
 export async function checkDomainManifests(
@@ -296,7 +313,8 @@ export async function checkDomainManifests(
   } catch (err: unknown) {
     return {
       originHeaders: { status: null, ttfbMs: null, server: null, xRobotsTag: null, strictTransportSecurity: null, contentSecurityPolicy: null, cacheControl: null },
-      robotsTxt: { exists: false, status: null, rawExcerpt: "", botRules: {}, declaredSitemaps: [], parseErrors: [] },
+      httpRedirect: { checkedUrl: base, status: null, location: null, redirectsToHttps: false, isPermanent: false },
+      robotsTxt: { exists: false, status: null, rawExcerpt: "", botRules: {}, disallowedPaths: {}, groups: [], declaredSitemaps: [], parseErrors: [] },
       sitemapXml: { exists: false, status: null, isIndex: false, discoveredUrlsCount: 0, sampleUrls: [], parseErrors: [] },
       llmsTxt: { exists: false, status: null, lineCount: 0, hasMarkdownLinks: false, excerpt: "" },
       llmsFullTxt: { exists: false, status: null, byteLength: 0 },
@@ -304,8 +322,11 @@ export async function checkDomainManifests(
     };
   }
 
-  // ── 1. Origin headers probe ──────────────────────────────────────────────────
-  const originHeadersResult = await fetchWithTimeout(`${base}/`, { method: "GET" });
+  // ── 1. Origin headers & HTTP->HTTPS redirect probe ───────────────────────────
+  const [originHeadersResult, httpRedirect] = await Promise.all([
+    fetchWithTimeout(`${base}/`, { method: "GET" }),
+    probeHttpRedirect(base),
+  ]);
   let originHeaders: OriginHeaders;
 
   if ("error" in originHeadersResult) {
@@ -329,16 +350,22 @@ export async function checkDomainManifests(
   let robotsTxt: RobotsTxtResult;
 
   if ("error" in robotsFetched) {
-    robotsTxt = { exists: false, status: null, rawExcerpt: "", botRules: {}, declaredSitemaps: [], parseErrors: [robotsFetched.error] };
+    robotsTxt = { exists: false, status: null, rawExcerpt: "", botRules: {}, disallowedPaths: {}, groups: [], declaredSitemaps: [], parseErrors: [robotsFetched.error] };
   } else {
     const { res } = robotsFetched;
     if (!res.ok) {
-      robotsTxt = { exists: false, status: res.status, rawExcerpt: "", botRules: {}, declaredSitemaps: [], parseErrors: [] };
+      robotsTxt = { exists: false, status: res.status, rawExcerpt: "", botRules: {}, disallowedPaths: {}, groups: [], declaredSitemaps: [], parseErrors: [] };
     } else {
       const raw = await res.text();
       const excerpt = raw.slice(0, EXCERPT_MAX);
-      const { botRules, declaredSitemaps, parseErrors } = parseRobotsTxt(raw);
-      robotsTxt = { exists: true, status: res.status, rawExcerpt: excerpt, botRules, declaredSitemaps, parseErrors };
+      const { botRules, disallowedPaths, groups, declaredSitemaps, parseErrors } = parseRobotsTxt(raw);
+      robotsTxt = { exists: true, status: res.status, rawExcerpt: excerpt, botRules, disallowedPaths, groups, declaredSitemaps, parseErrors };
+      console.info("[robots.txt]", {
+        url: robotsUrl,
+        botRules,
+        disallowedPaths,
+        rawExcerpt: excerpt.slice(0, 400),
+      });
     }
   }
 
@@ -396,7 +423,7 @@ export async function checkDomainManifests(
     }
   }
 
-  return { originHeaders, robotsTxt, sitemapXml, llmsTxt, llmsFullTxt };
+  return { originHeaders, httpRedirect, robotsTxt, sitemapXml, llmsTxt, llmsFullTxt };
 }
 
 // ─── JSON Schema (OpenAI function-calling format) ──────────────────────────────

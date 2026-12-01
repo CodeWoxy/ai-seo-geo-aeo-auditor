@@ -2,12 +2,22 @@
 
 /**
  * src/components/LiveProgressPanel.tsx
- * Pipeline stage progress stepper + dark midnight telemetry stream console.
+ * Pipeline stage progress stepper, per-agent live deadlines/elapsed status,
+ * and dark midnight telemetry stream console.
  */
 
-import React, { useEffect, useRef } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { clsx } from "clsx";
-import { Check, Circle, Loader2, Terminal, WifiOff } from "lucide-react";
+import {
+  AlertTriangle,
+  Check,
+  Circle,
+  Clock,
+  Loader2,
+  Terminal,
+  WifiOff,
+  XCircle,
+} from "lucide-react";
 import { Card } from "./ui";
 
 export type ProgressLogEntry = {
@@ -17,12 +27,43 @@ export type ProgressLogEntry = {
   text: string;
 };
 
+export type LiveAgentKey =
+  | "technical"
+  | "onpage_eeat"
+  | "schema_geo"
+  | "remediation_synthesizer";
+
+export type LiveAgentState = {
+  status: "pending" | "running" | "done" | "timed_out" | "fallback" | "unavailable";
+  startedAtMs?: number;
+  elapsedMs?: number;
+  deadlineMs?: number;
+  issueCount?: number;
+};
+
+export type LiveAgentMap = Record<LiveAgentKey, LiveAgentState>;
+
+export const INITIAL_AGENT_MAP: LiveAgentMap = {
+  technical: { status: "pending" },
+  onpage_eeat: { status: "pending" },
+  schema_geo: { status: "pending" },
+  remediation_synthesizer: { status: "pending" },
+};
+
+const AGENT_META: Array<{ key: LiveAgentKey; label: string }> = [
+  { key: "technical", label: "Technical" },
+  { key: "onpage_eeat", label: "On-Page & E-E-A-T" },
+  { key: "schema_geo", label: "Schema & GEO" },
+  { key: "remediation_synthesizer", label: "Synthesizer" },
+];
+
 type LiveProgressPanelProps = {
   status: "connecting" | "queued" | "crawling" | "analyzing";
   progressPct: number;
   currentStage: string | null;
   reconnecting: boolean;
   logs: ProgressLogEntry[];
+  agents?: LiveAgentMap;
 };
 
 const STAGES = [
@@ -39,8 +80,21 @@ export function LiveProgressPanel({
   currentStage,
   reconnecting,
   logs,
+  agents,
 }: LiveProgressPanelProps) {
   const logEndRef = useRef<HTMLDivElement | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  const hasRunningAgent = Boolean(
+    agents &&
+      Object.values(agents).some((a) => a.status === "running" && a.startedAtMs)
+  );
+
+  useEffect(() => {
+    if (!hasRunningAgent) return;
+    const timer = setInterval(() => setNowMs(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [hasRunningAgent]);
 
   useEffect(() => {
     logEndRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -63,13 +117,13 @@ export function LiveProgressPanel({
               <div className="text-sm font-semibold text-slate-900">
                 {currentStage ??
                   (status === "connecting"
-                    ? "Opening telemetry stream…"
+                    ? "Loading audit progress…"
                     : status === "queued"
                       ? "Queued — waiting for worker slot…"
                       : "Running audit…")}
               </div>
               <div className="text-xs text-slate-500">
-                Streaming live events from headless Chromium and audit agents
+                Expected duration: ~2–5 min for 10 pages (hard cap &lt; 8 min)
               </div>
             </div>
           </div>
@@ -124,6 +178,74 @@ export function LiveProgressPanel({
             );
           })}
         </div>
+
+        {/* Per-agent live status & deadlines */}
+        {agents && (status === "analyzing" || progressPct >= 65) && (
+          <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-4">
+            {AGENT_META.map((item) => {
+              const info = agents[item.key];
+              const elapsedSec =
+                info.elapsedMs !== undefined
+                  ? Math.round(info.elapsedMs / 1000)
+                  : info.status === "running" && info.startedAtMs
+                    ? Math.max(0, Math.round((nowMs - info.startedAtMs) / 1000))
+                    : null;
+              const deadlineSec = info.deadlineMs
+                ? Math.round(info.deadlineMs / 1000)
+                : null;
+
+              return (
+                <div
+                  key={item.key}
+                  className={clsx(
+                    "flex items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-[11px]",
+                    info.status === "done"
+                      ? "border-emerald-200 bg-emerald-50/70 text-emerald-800"
+                      : info.status === "timed_out"
+                        ? "border-rose-200 bg-rose-50/80 text-rose-800"
+                        : info.status === "fallback" || info.status === "unavailable"
+                          ? "border-amber-200 bg-amber-50/80 text-amber-800"
+                          : info.status === "running"
+                            ? "border-blue-200 bg-blue-50/70 text-blue-800"
+                            : "border-slate-200/70 bg-slate-50/60 text-slate-500"
+                  )}
+                >
+                  <div className="flex min-w-0 items-center gap-1.5">
+                    {info.status === "done" ? (
+                      <Check className="h-3 w-3 shrink-0 text-emerald-600" />
+                    ) : info.status === "timed_out" ? (
+                      <XCircle className="h-3 w-3 shrink-0 text-rose-600" />
+                    ) : info.status === "fallback" || info.status === "unavailable" ? (
+                      <AlertTriangle className="h-3 w-3 shrink-0 text-amber-600" />
+                    ) : info.status === "running" ? (
+                      <Loader2 className="h-3 w-3 shrink-0 animate-spin text-blue-600 motion-reduce:animate-none" />
+                    ) : (
+                      <Clock className="h-3 w-3 shrink-0" />
+                    )}
+                    <span className="truncate font-medium">{item.label}</span>
+                  </div>
+                  <span className="shrink-0 font-mono tabular-nums">
+                    {info.status === "pending"
+                      ? "pending"
+                      : info.status === "timed_out"
+                        ? `timed out${elapsedSec !== null ? ` (${elapsedSec}s)` : ""}`
+                        : info.status === "fallback"
+                          ? "fallback"
+                          : info.status === "unavailable"
+                            ? "unavailable"
+                            : info.status === "done"
+                              ? `${elapsedSec ?? 0}s`
+                              : deadlineSec && elapsedSec !== null
+                                ? `${elapsedSec}/${deadlineSec}s`
+                                : elapsedSec !== null
+                                  ? `${elapsedSec}s`
+                                  : "running"}
+                  </span>
+                </div>
+              );
+            })}
+          </div>
+        )}
       </div>
 
       {/* Live Terminal Console */}

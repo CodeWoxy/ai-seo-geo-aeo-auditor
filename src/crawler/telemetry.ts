@@ -27,6 +27,7 @@ function capLinks(links: string[]): string[] {
 export interface CompactTelemetryContext {
   origin: string;
   crawlOptions: Record<string, unknown>;
+  crawledUrls: string[];
   domainManifests: CrawlResult["manifests"];
   pages: Array<Record<string, unknown>>;
   deterministicFindings: DeterministicFindings;
@@ -44,6 +45,7 @@ export function buildTelemetryContext(
   },
   origin: string
 ): CompactTelemetryContext {
+  const crawledUrls = crawl.pages.map((p) => p.finalUrl || p.url);
   const compactPages = crawl.pages.map((p) => ({
     url: p.url,
     finalUrl: p.finalUrl,
@@ -75,6 +77,7 @@ export function buildTelemetryContext(
       externalLinkUrls: capLinks(p.linkStats.externalLinkUrls ?? []),
     },
     jsonLdBlocks: p.jsonLdBlocks,
+    rawHtml: p.rawHtml,
     inboundInternalLinks: p.inboundInternalLinks,
     clickDepth: p.clickDepth,
     ...(p.error ? { error: p.error } : {}),
@@ -83,6 +86,7 @@ export function buildTelemetryContext(
   const context: CompactTelemetryContext = {
     origin,
     crawlOptions,
+    crawledUrls,
     domainManifests: crawl.manifests,
     pages: compactPages,
     deterministicFindings: findings,
@@ -120,6 +124,73 @@ export function buildTelemetryContext(
     for (const page of context.pages) {
       const text = typeof page.mainTextExcerpt === "string" ? page.mainTextExcerpt : "";
       page.mainTextExcerpt = limit > 0 ? text.slice(0, limit) : "";
+    }
+  }
+
+  // Step 3: compact link arrays and robotsTxt internal groups if still over budget
+  if (JSON.stringify(context).length >= MAX_TELEMETRY_CHARS) {
+    if (context.domainManifests?.robotsTxt) {
+      context.domainManifests = {
+        ...context.domainManifests,
+        robotsTxt: {
+          ...context.domainManifests.robotsTxt,
+          groups: undefined,
+        },
+      };
+    }
+    for (const page of context.pages) {
+      const ls = page.linkStats as Record<string, unknown> | undefined;
+      if (ls) {
+        const internal = Array.isArray(ls.internalLinkUrls) ? ls.internalLinkUrls : [];
+        const external = Array.isArray(ls.externalLinkUrls) ? ls.externalLinkUrls : [];
+        ls.internalLinkUrls = internal.slice(0, 8);
+        ls.externalLinkUrls = external.slice(0, 5);
+      }
+      const headings = Array.isArray(page.headings) ? page.headings : [];
+      if (headings.length > 15) {
+        page.headings = headings.slice(0, 15);
+      }
+    }
+  }
+
+  // Step 4: last-resort compaction so buildAgentUserPrompt (< 60,000 chars) never throws
+  if (JSON.stringify(context).length >= MAX_TELEMETRY_CHARS) {
+    for (const page of context.pages) {
+      const ls = page.linkStats as Record<string, unknown> | undefined;
+      if (ls) {
+        ls.internalLinkUrls = [];
+        ls.externalLinkUrls = [];
+      }
+      page.hreflangAlternates = [];
+      const img = page.imageStats as Record<string, unknown> | undefined;
+      if (img) img.sampleSelectors = [];
+    }
+  }
+
+  // Step 5: trim verbose tag maps / mismatch samples if a 25-page site still exceeds budget
+  if (JSON.stringify(context).length >= MAX_TELEMETRY_CHARS) {
+    for (const page of context.pages) {
+      const og = page.ogTags as Record<string, string> | undefined;
+      if (og && og["og:image"]) {
+        page.ogTags = { "og:image": og["og:image"] };
+      } else {
+        page.ogTags = {};
+      }
+      page.twitterTags = {};
+      const rh = page.rawHtml as Record<string, unknown> | undefined;
+      if (rh) {
+        const rog = rh.ogTags as Record<string, string> | undefined;
+        rh.ogTags = rog && rog["og:image"] ? { "og:image": rog["og:image"] } : {};
+        rh.twitterTags = {};
+        rh.redirectChain = [];
+      }
+    }
+    if (Array.isArray(context.deterministicFindings.rawVsRenderedMismatches)) {
+      context.deterministicFindings = {
+        ...context.deterministicFindings,
+        rawVsRenderedMismatches:
+          context.deterministicFindings.rawVsRenderedMismatches.slice(0, 20),
+      };
     }
   }
 

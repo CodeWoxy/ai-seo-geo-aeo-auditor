@@ -69,14 +69,15 @@ export function normalizeBaseUrl(url: string): string {
 
 /**
  * Create a per-audit OpenAI-compatible client.
+ * `maxRetries` is 0 so agent hard deadlines and single-retry backoff are strictly controlled.
  */
-export function makeClient(cfg: LlmConfig): OpenAI {
-  const timeoutMs = Number(process.env.LLM_TIMEOUT_MS) || 240_000;
+export function makeClient(cfg: LlmConfig, timeoutMs?: number): OpenAI {
+  const effectiveTimeout = timeoutMs ?? (Number(process.env.LLM_TIMEOUT_MS) || 150_000);
   return new OpenAI({
     baseURL: normalizeBaseUrl(cfg.baseUrl),
     apiKey: cfg.apiKey,
-    timeout: timeoutMs,
-    maxRetries: 2,
+    timeout: effectiveTimeout,
+    maxRetries: 0,
   });
 }
 
@@ -117,7 +118,8 @@ function isReasoningEffortUnsupportedError(err: unknown): boolean {
 export async function callChatCompletion(
   client: OpenAI,
   cfg: LlmConfig,
-  params: Omit<ChatCompletionCreateParamsNonStreaming, "model" | "reasoning_effort">
+  params: Omit<ChatCompletionCreateParamsNonStreaming, "model" | "reasoning_effort">,
+  options?: { signal?: AbortSignal }
 ): Promise<{ completion: ChatCompletion; usage: LlmUsage; latencyMs: number }> {
   const start = Date.now();
 
@@ -127,16 +129,18 @@ export async function callChatCompletion(
     ...(cfg.reasoningEffort ? { reasoning_effort: cfg.reasoningEffort } : {}),
   };
 
+  const reqOpts = options?.signal ? { signal: options.signal } : undefined;
+
   let completion: ChatCompletion;
   try {
-    completion = await client.chat.completions.create(payload);
+    completion = await client.chat.completions.create(payload, reqOpts);
   } catch (err: unknown) {
     if (cfg.reasoningEffort && isReasoningEffortUnsupportedError(err)) {
       const retryPayload: ChatCompletionCreateParamsNonStreaming = {
         ...params,
         model: cfg.modelId,
       };
-      completion = await client.chat.completions.create(retryPayload);
+      completion = await client.chat.completions.create(retryPayload, reqOpts);
     } else {
       throw err;
     }

@@ -7,6 +7,7 @@
 import { z } from "zod";
 import type { Browser, BrowserContext, Page } from "playwright";
 import { guardUrl } from "@/security/urlGuard";
+import { inspectRawHtml, type RawHtmlSnapshot } from "./inspectRawHtml";
 
 // ─── Zod schema ────────────────────────────────────────────────────────────────
 
@@ -99,6 +100,7 @@ export interface InspectRenderedPageResult {
   imageStats: ImageStats;
   linkStats: LinkStats;
   jsonLdBlocks: JsonLdBlock[];
+  rawHtml?: RawHtmlSnapshot;
   error?: string;
 }
 
@@ -169,13 +171,15 @@ async function evaluatePage(page: Page, pageOrigin: string): Promise<PageMetrics
     const ogTags: Record<string, string> = {};
     const twitterTags: Record<string, string> = {};
     document.querySelectorAll<HTMLMetaElement>("meta[property^='og:']").forEach((el) => {
-      const prop = el.getAttribute("property");
+      const prop = el.getAttribute("property")?.toLowerCase();
       if (prop) ogTags[prop] = el.content;
     });
-    document.querySelectorAll<HTMLMetaElement>("meta[name^='twitter:']").forEach((el) => {
-      const name = el.getAttribute("name");
-      if (name) twitterTags[name] = el.content;
-    });
+    document
+      .querySelectorAll<HTMLMetaElement>("meta[name^='twitter:'], meta[property^='twitter:']")
+      .forEach((el) => {
+        const name = (el.getAttribute("name") ?? el.getAttribute("property"))?.toLowerCase();
+        if (name && !(name in twitterTags)) twitterTags[name] = el.content;
+      });
 
     // ── Headings ──────────────────────────────────────────────────────────────
     const headings: HeadingEntry[] = [];
@@ -414,6 +418,12 @@ export async function inspectRenderedPage(
     let finalStatus: number | null = null;
 
     page.on("response", (response) => {
+      if (
+        !response.request().isNavigationRequest() ||
+        response.request().frame() !== page?.mainFrame()
+      ) {
+        return;
+      }
       const status = response.status();
       if (status >= 300 && status < 400) {
         redirectChain.push({
@@ -425,6 +435,9 @@ export async function inspectRenderedPage(
         finalStatus = status;
       }
     });
+
+    // Fetch raw HTML (no JS) concurrently with Chromium navigation
+    const rawHtmlPromise = inspectRawHtml(guardedUrl.normalized, profile.userAgent);
 
     // Navigate with networkidle fallback
     let navError: string | undefined;
@@ -444,6 +457,7 @@ export async function inspectRenderedPage(
       }
     }
 
+    const rawHtml = await rawHtmlPromise;
     const finalUrl = page.url();
     const loadTimeMs = Date.now() - start;
 
@@ -478,6 +492,7 @@ export async function inspectRenderedPage(
         imageStats: { totalImages: 0, missingAltCount: 0, emptyAltCount: 0, missingDimensionsCount: 0, sampleSelectors: [] },
         linkStats: { internalLinks: 0, externalLinks: 0, brokenOrSuspiciousHrefs: 0, genericAnchorCount: 0, internalLinkUrls: [], externalLinkUrls: [], genericAnchors: [] },
         jsonLdBlocks: [],
+        rawHtml,
         error: navError,
       };
     }
@@ -491,6 +506,7 @@ export async function inspectRenderedPage(
       loadTimeMs,
       redirectChain,
       ...metrics,
+      rawHtml,
     };
   } catch (err: unknown) {
     return {

@@ -38,6 +38,12 @@ const CreateAuditSchema = z.object({
       respectRobotsTxt: z.boolean().optional(),
     })
     .optional(),
+  timeouts: z
+    .object({
+      agentTimeoutSec: z.number().int().optional(),
+      synthesizerTimeoutSec: z.number().int().optional(),
+    })
+    .optional(),
 });
 
 export async function GET(req: Request) {
@@ -57,7 +63,7 @@ export async function POST(req: Request) {
   const body = await parseJsonBody(req, CreateAuditSchema);
   if (!body.ok) return body.response;
 
-  const { targetUrl, providerConfig, providerId, crawlOptions } = body.data;
+  const { targetUrl, providerConfig, providerId, crawlOptions, timeouts } = body.data;
 
   // Mutual exclusivity check
   if (providerConfig && providerId) {
@@ -168,6 +174,15 @@ export async function POST(req: Request) {
     modelUsed,
   });
 
+  const agentTimeoutSec = Math.min(
+    300,
+    Math.max(30, timeouts?.agentTimeoutSec ?? 180)
+  );
+  const synthesizerTimeoutSec = Math.min(
+    240,
+    Math.max(30, timeouts?.synthesizerTimeoutSec ?? 120)
+  );
+
   enqueueAudit({
     auditId,
     targetUrl: guardedTarget.normalized,
@@ -179,6 +194,10 @@ export async function POST(req: Request) {
     },
     llm,
     modelUsed,
+    timeouts: {
+      agentTimeoutMs: agentTimeoutSec * 1000,
+      synthesizerTimeoutMs: synthesizerTimeoutSec * 1000,
+    },
   });
 
   return NextResponse.json(

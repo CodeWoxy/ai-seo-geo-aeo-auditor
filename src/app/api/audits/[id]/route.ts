@@ -5,7 +5,12 @@
  */
 
 import { NextResponse } from "next/server";
-import { deleteAudit, getAudit, getPreviousCompletedAudit } from "@/db";
+import {
+  deleteAudit,
+  getAudit,
+  getPreviousCompletedAudit,
+  listEventsSince,
+} from "@/db";
 import { apiError } from "@/lib/apiResponse";
 import { requestCancel } from "@/queue/auditWorker";
 
@@ -23,8 +28,19 @@ export async function GET(
   }
 
   const previous = getPreviousCompletedAudit(audit.domain, audit.createdAt);
+  const inProgress =
+    audit.status === "queued" ||
+    audit.status === "crawling" ||
+    audit.status === "analyzing";
+  const allEvents = inProgress ? listEventsSince(id, 0) : [];
+  const latestEventId =
+    allEvents.length > 0 ? allEvents[allEvents.length - 1].id : 0;
+  const recentEvents = allEvents.slice(-200);
 
-  return NextResponse.json({ audit, previous }, { status: 200 });
+  return NextResponse.json(
+    { audit, previous, recentEvents, latestEventId },
+    { status: 200 }
+  );
 }
 
 export async function DELETE(

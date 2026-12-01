@@ -142,7 +142,7 @@ Return **only** a JSON object:
       "category": "Schema & GEO",
       "title": "No /llms.txt manifest for AI agents",
       "affectedUrls": ["https://example.com/llms.txt"],
-      "evidence": "GET /llms.txt → 404; site publishes 6 content-rich pages suited for citation",
+      "evidence": "GET /llms.txt → 404; site crawled <N> pages suited for citation",
       "impact": "AI agents have no curated, token-efficient map of the site and fall back to noisy HTML extraction, lowering citation accuracy.",
       "fixSummary": "Publish the provided draft at the site root and link it with rel=\"describedby\".",
       "codeFix": { "language": "text", "filenameHint": "public/llms.txt", "snippet": "# see generatedAssets.llmsTxtDraft" }
