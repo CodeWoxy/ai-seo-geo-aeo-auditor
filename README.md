@@ -92,11 +92,27 @@ Open `http://127.0.0.1:3000` in your browser.
 
 This repository includes a public **Model Context Protocol (MCP)** stdio server and an agent **Skill** so AI coding assistants can run audits and apply fixes directly:
 
-- **MCP Server:** [`mcp/server.mjs`](./mcp/server.mjs) (example client config in [`mcp/mcp-config.example.json`](./mcp/mcp-config.example.json))
-  - Exposes `auditor_health`, `run_seo_audit`, `get_audit_report`, `list_audits`, `export_audit_report`, and `cancel_audit`.
-  - Set `SEO_AUDITOR_URL` (defaults to `http://127.0.0.1:3000`) and run `node mcp/server.mjs` (or `npm run mcp`).
 - **Agent Skill:** [`.agents/skills/seo-auditor/SKILL.md`](./.agents/skills/seo-auditor/SKILL.md)
-  - Ready for Antigravity, Claude Code, Cursor, Codex, and `npx skills add`.
+  ```bash
+  # Install into Antigravity, Claude Code, Cursor, Codex, etc.
+  npx skills add CodeWoxy/ai-seo-geo-aeo-auditor
+  ```
+- **MCP Server:** [`mcp/server.mjs`](./mcp/server.mjs) (package manifest [`mcp/package.json`](./mcp/package.json), example config [`mcp/mcp-config.example.json`](./mcp/mcp-config.example.json))
+  - Exposes `auditor_health`, `run_seo_audit`, `get_audit_report`, `list_audits`, `export_audit_report`, and `cancel_audit`.
+  - Run locally with `node mcp/server.mjs` (or `npm run mcp`), or via npm once published:
+    ```json
+    {
+      "mcpServers": {
+        "seo-auditor": {
+          "command": "npx",
+          "args": ["-y", "@codewoxy/seo-auditor-mcp"],
+          "env": {
+            "SEO_AUDITOR_URL": "http://127.0.0.1:3000"
+          }
+        }
+      }
+    }
+    ```
 
 ---
 

@@ -1,0 +1,37 @@
+{
+  "name": "@codewoxy/seo-auditor-mcp",
+  "version": "1.0.0",
+  "description": "Zero-dependency MCP stdio server for the AI SEO & GEO/AEO Auditor",
+  "license": "MIT",
+  "author": "Mirza Amin <aminahmad2009@gmail.com> (https://codewoxy.com)",
+  "homepage": "https://github.com/CodeWoxy/ai-seo-geo-aeo-auditor",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/CodeWoxy/ai-seo-geo-aeo-auditor.git",
+    "directory": "mcp"
+  },
+  "bugs": {
+    "url": "https://github.com/CodeWoxy/ai-seo-geo-aeo-auditor/issues"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "seo",
+    "geo",
+    "aeo",
+    "llms-txt",
+    "codewoxy"
+  ],
+  "type": "module",
+  "bin": {
+    "seo-auditor-mcp": "./server.mjs"
+  },
+  "files": [
+    "server.mjs",
+    "mcp-config.example.json",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=18"
+  }
+}
