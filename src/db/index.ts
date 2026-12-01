@@ -123,34 +123,54 @@ function openDatabase(): Database.Database {
   const resolved = resolveDatabasePath();
   fs.mkdirSync(path.dirname(resolved), { recursive: true });
   const conn = new Database(resolved);
+  conn.pragma("busy_timeout = 5000");
   conn.pragma("journal_mode = WAL");
   conn.pragma("foreign_keys = ON");
+  conn.exec(SCHEMA_DDL);
   return conn;
 }
 
 const globalForSqlite = globalThis as unknown as {
   __seoAuditorSqlite?: Database.Database;
+  __seoAuditorDrizzle?: ReturnType<typeof drizzle>;
 };
 
-export const sqlite: Database.Database =
-  globalForSqlite.__seoAuditorSqlite ?? openDatabase();
-
-if (process.env.NODE_ENV !== "production") {
-  globalForSqlite.__seoAuditorSqlite = sqlite;
+function getSqlite(): Database.Database {
+  if (!globalForSqlite.__seoAuditorSqlite) {
+    globalForSqlite.__seoAuditorSqlite = openDatabase();
+  }
+  return globalForSqlite.__seoAuditorSqlite;
 }
 
-export const db = drizzle(sqlite);
+function getDb() {
+  if (!globalForSqlite.__seoAuditorDrizzle) {
+    globalForSqlite.__seoAuditorDrizzle = drizzle(getSqlite());
+  }
+  return globalForSqlite.__seoAuditorDrizzle;
+}
 
-/** Idempotent bootstrap — runs on first import; `npm run db:push` remains available for dev migrations. */
+function makeLazyProxy<T extends object>(getter: () => T): T {
+  return new Proxy({} as T, {
+    get(_target, prop) {
+      const instance = getter();
+      const value = Reflect.get(instance, prop, instance);
+      return typeof value === "function" ? value.bind(instance) : value;
+    },
+  });
+}
+
+export const sqlite: Database.Database = makeLazyProxy(getSqlite);
+export const db: ReturnType<typeof drizzle> = makeLazyProxy(getDb);
+
+/** Idempotent bootstrap — runs automatically on first DB access; `npm run db:push` remains available for dev migrations. */
 export function ensureSchema(): void {
-  sqlite.exec(SCHEMA_DDL);
+  getSqlite().exec(SCHEMA_DDL);
 }
-ensureSchema();
 
 /** Used by GET /api/health (plan 09). */
 export function readiness(): boolean {
   try {
-    sqlite.prepare("SELECT 1").get();
+    getSqlite().prepare("SELECT 1").get();
     return true;
   } catch {
     return false;
