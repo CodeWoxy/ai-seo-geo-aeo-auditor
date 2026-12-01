@@ -30,14 +30,16 @@ The application runs as a single Next.js 15 Node.js server (`runtime = "nodejs"`
 
 1. **Configuration (optional):** The user configures an OpenAI-compatible provider in `SettingsModal` (`localStorage` key `seoAuditor.provider`) or saves a server-side preset via `POST /api/providers` (encrypted in `provider_configs`). Audits can also run without a provider in deterministic-only mode.
 2. **Launch:** `POST /api/audits` validates the request with Zod, verifies `targetUrl` (and inline `providerConfig.baseUrl`) with `guardUrl()`, inserts an `audits` row (`status = "queued"`), calls `enqueueAudit()`, and returns `202 { auditId, streamUrl }`.
-3. **Live Stream:** The browser opens `EventSource("/api/audits/:id/stream")` and stores `auditId` in `localStorage` (`seoAuditor.activeAudit`) so refreshing mid-audit automatically re-attaches.
+3. **Live Stream & Reload Resume:** The browser opens `EventSource("/api/audits/:id/stream?lastEventId=...")` and stores `auditId` in `localStorage` (`seoAuditor.activeAudit`). On reload during an active audit, `GET /api/audits/:id` returns `recentEvents` and `latestEventId` so the UI immediately jumps to the stored `progressPct`, stage, and live agent statuses instead of replaying from `0%`.
 4. **Worker Execution (`src/queue/auditWorker.ts`):**
-   - **Phase A — Domain Probes (`0–5%`):** Calls `checkDomainManifests(origin)` for root headers, `robots.txt`, `sitemap.xml`, `llms.txt`, and `llms-full.txt`. If `respectRobotsTxt` is enabled and the audit UA is disallowed at `/`, the crawl aborts fast with `CrawlBlockedError`.
-   - **Phase B — Bounded BFS Crawl (`5–60%`):** Seeds the queue with `targetUrl` plus the shallowest same-host URLs from `sitemap.xml`. Crawls up to `maxPages` (1–25) and `maxDepth` (1–5) with concurrency `3`, `20 s` per-page navigation timeout, and a `90 s` overall crawl budget. Results are cached in `pageCache` by `finalUrl`.
-   - **Phase C — Deterministic Rules & Telemetry (`60–65%`):** Runs `computeDeterministicFindings(crawl)` and `buildTelemetryContext(...)`, enforcing the `< 60,000`-char prompt budget before handing context to LLM agents.
+   - **Phase A — Domain Probes (`0–5%`):** Calls `checkDomainManifests(origin)` for root headers, HTTP→HTTPS redirect behavior (`httpRedirect`), `robots.txt` (parsed via shared RFC 9309 `src/security/robotsParser.ts`), `sitemap.xml`, `llms.txt`, and `llms-full.txt`. If `respectRobotsTxt` is enabled and the start URL path is disallowed for the audit UA, the crawl aborts fast with `CrawlBlockedError`; path-specific disallows (e.g. `Disallow: /admin/`) skip only disallowed paths.
+   - **Phase B — Bounded BFS Crawl (`5–60%`):** Seeds the queue with `targetUrl` plus the shallowest allowed same-host URLs from `sitemap.xml`. Crawls up to `maxPages` (1–25) and `maxDepth` (1–5) with concurrency `3`, `20 s` per-page navigation timeout, concurrent plain HTTP GET raw-HTML inspection (`inspectRawHtml.ts`), and a `90 s` overall crawl budget. Results are cached in `pageCache` by `finalUrl`.
+   - **Phase C — Deterministic Rules & Telemetry (`60–65%`):** Runs `computeDeterministicFindings(crawl)` (comparing Raw HTML vs Rendered DOM across 10 crawler-facing fields and driving checks from the worse of raw/rendered) and `buildTelemetryContext(...)`, enforcing the `< 60,000`-char prompt budget with 5-step progressive compaction before handing context to LLM agents.
    - **Phase D — Multi-Agent Analysis (`65–100%`):**
-     - If an LLM config is present, Agents 1–3 (`technical`, `onpage_eeat`, `schema_geo`) run in parallel via `Promise.allSettled`, each limited to 3 tool rounds / 6 tool calls. Agent 4 (`remediation_synthesizer`) then deduplicates issues, computes official scores, and writes the final report.
-     - If no LLM config is supplied (or Agent 4 fails validation), `buildFallbackReport()` computes deterministic scores and produces a valid `FinalReport` with warnings.
+     - Runs `computeDeterministicBaseline(crawl, findings)` as the authoritative score base.
+     - If an LLM config (or `DEFAULT_LLM_*`) is present, Agents 1–3 (`technical`, `onpage_eeat`, `schema_geo`) run in parallel via `Promise.allSettled` under hard per-agent deadlines (default `180 s`, bounded tool loop max 3 rounds / 6 calls). Agent 4 (`remediation_synthesizer`, default `120 s` deadline) consolidates findings, failing fast on timeout into `"deterministic synthesis — LLM synthesis timed out"`.
+     - Novel LLM findings adjust baseline category scores by at most `±5` points per category (unavailable/timed-out agents make `0` score change), ensuring reproducible `±5`-point stability. Every report records `executionMeta` (`modelUsed`, `agentStatuses`, `totalTokens`, `durationMs`, `synthesisMode`).
+     - Generated `llms.txt` and `recommendedJsonLd` assets are sanitized against crawled URLs (`sanitizeGeneratedAssets`).
 5. **Completion & History Delta:** Final scores, telemetry, report JSON, token counts, and duration are saved via `finalizeAudit()`. `GET /api/audits/:id` also returns `previous` (the most recent earlier completed audit for the same `domain`) to render score deltas.
 
 ---
@@ -87,25 +89,30 @@ Score bands used in the UI and exporters:
 ```text
 src/
 ├── app/
+│   ├── [id]/page.tsx        # Dynamic audit workspace route
 │   ├── api/                 # Node.js route handlers (health, providers, settings/test, audits/*)
+│   ├── llms.txt/route.ts    # Plain-text llmstxt.org v2.1 manifest (text/plain)
 │   ├── globals.css          # Tailwind base + print media utility
-│   ├── layout.tsx           # Root HTML shell & metadata
-│   └── page.tsx             # Client state machine & tabbed workspace
+│   ├── layout.tsx           # Root HTML shell, OG/Twitter/JSON-LD metadata
+│   ├── page.tsx             # Home workspace (passes server defaultEnvProvider)
+│   ├── robots.ts            # Dynamic /robots.txt generator
+│   └── sitemap.ts           # Dynamic /sitemap.xml generator
+├── middleware.ts            # 308 permanent HTTPS redirect for x-forwarded-proto: http
 ├── components/              # Runner bar, progress panel, score overview, issues/pages/assets/history UI
 ├── crawler/                 # BFS crawlEngine, deterministicRules, telemetry builder
 ├── db/                      # Drizzle schema & SQLite helpers
 ├── exporters/               # Markdown, JSON, and print-ready HTML exporters
 ├── lib/                     # Client apiFetch + localStorage helpers, server apiResponse helpers
-├── llm/                     # OpenAI-compatible client, JSON repair loop, multi-agent orchestrator
+├── llm/                     # OpenAI-compatible client, timeout/repair loop, multi-agent orchestrator
 ├── queue/                   # Serialized auditWorker + in-process SSE eventBus
-├── security/                # SSRF urlGuard + AES-256-GCM crypto
+├── security/                # SSRF urlGuard, RFC 9309 robotsParser, AES-256-GCM crypto
 ├── skills/                  # Skill markdown loader + Zod output contracts
-└── tools/                   # 5 deterministic tools + OpenAI tool registry
+└── tools/                   # Deterministic tools (incl. inspectRawHtml) + OpenAI tool registry
 skills/
 ├── 01-technical-crawlability.md
 ├── 02-onpage-content-eeat.md
 ├── 03-schema-geo-aeo.md
 ├── 04-remediation-synthesizer.md
 └── references/              # Normative reference docs (ignored by skillLoader)
-scripts/                     # Verification scripts (verify-security, verify-db, verify-qa)
+scripts/                     # Verification scripts (verify-security, verify-db, verify-qa, verify-regressions)
 ```

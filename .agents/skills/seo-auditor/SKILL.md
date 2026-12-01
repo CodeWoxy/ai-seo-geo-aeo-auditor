@@ -9,8 +9,8 @@ Use this skill whenever the user wants to audit a public website for search engi
 
 ## Prerequisites
 
-1. Ensure the **AI SEO & GEO/AEO Auditor** web app is running (default `http://127.0.0.1:3000`, configurable via `SEO_AUDITOR_URL`).
-2. Either configure the `seo-auditor` MCP server (`mcp/server.mjs`) in your agent client, or call its HTTP API directly.
+1. Ensure the **AI SEO & GEO/AEO Auditor** web app is reachable (hosted default `https://seo.codewoxy.com`, or self-hosted/local `http://127.0.0.1:3000`, configurable via `SEO_AUDITOR_URL`).
+2. Either configure the `seo-auditor` MCP server (`mcp/server.mjs` / `@codewoxy/seo-auditor-mcp`) in your agent client, or call its HTTP API directly.
 
 ---
 
@@ -64,13 +64,13 @@ If MCP tools are unavailable in your environment:
 
 ```bash
 # 1. Start audit
-curl -s -X POST http://127.0.0.1:3000/api/audits \
+curl -s -X POST https://seo.codewoxy.com/api/audits \
   -H "Content-Type: application/json" \
   -d '{"targetUrl":"https://example.com","crawlOptions":{"maxPages":10}}'
 
 # 2. Fetch report
-curl -s http://127.0.0.1:3000/api/audits/<auditId>
+curl -s https://seo.codewoxy.com/api/audits/<auditId>
 
 # 3. Export Markdown / JSON / HTML
-curl -s "http://127.0.0.1:3000/api/audits/<auditId>/export?format=markdown"
+curl -s "https://seo.codewoxy.com/api/audits/<auditId>/export?format=markdown"
 ```

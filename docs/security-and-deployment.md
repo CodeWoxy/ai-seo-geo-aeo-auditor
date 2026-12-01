@@ -77,7 +77,9 @@ Key container settings in `docker-compose.yml`:
 - `ENCRYPTION_SECRET=${ENCRYPTION_SECRET:?...}` — refuses to start if unset.
 - `healthcheck` — polls `http://127.0.0.1:3000/api/health` every 30 s.
 
-### Reverse Proxy (Nginx / Caddy / Coolify) — SSE Settings
+### Reverse Proxy (Nginx / Caddy / Coolify) — SSE & Permanent HTTPS Redirect
+
+- **Permanent HTTPS Redirect (`src/middleware.ts`):** When a proxy forwards plain HTTP with `x-forwarded-proto: http` for a public hostname, `src/middleware.ts` responds with `308 Permanent Redirect` to `https://...` (exempting `localhost`, `127.0.0.1`, `.local`, and `/api/health`). Note that if Coolify/Traefik terminates port `80` before forwarding to the container, ensure Traefik's `redirectscheme.permanent=true` option is enabled so edge `http://` redirects return `301`/`308` rather than `307`.
 
 The live audit log uses Server-Sent Events (`GET /api/audits/:id/stream`). Reverse proxies **must disable response buffering** so progress events stream immediately instead of arriving in batches:
 
@@ -115,3 +117,4 @@ sqlite3 /path/to/seo-auditor.db ".backup '/path/to/backup.db'"
 | Security & Crypto | `npx -y tsx scripts/verify-security.ts` | SSRF blocklist (IPv4/IPv6/schemes/credentials), public DNS resolution, AES-256-GCM round-trip, tamper failure, `maskKey` |
 | Database | `npx -y tsx scripts/verify-db.ts` | Schema bootstrap, audit CRUD, event log replay, `getPreviousCompletedAudit`, provider clamping & secret hiding |
 | End-to-End QA | `npm run build && npx -y tsx scripts/verify-qa.ts` | Live `next start` HTTP server, SSRF matrix across `/api/audits` & `/api/settings/test`, `400`/`404`/`409` contracts, mixed tool batches, deterministic rules, mock LLM error/retry matrix, and HTML XSS escaping |
+| Regressions | `npx -y tsx scripts/verify-regressions.ts` | RFC 9309 `robots.txt` rules, raw HTML vs rendered DOM parity & worse-of-both checks, `±5` score reproducibility, and `llms.txt`/JSON-LD URL sanitization |

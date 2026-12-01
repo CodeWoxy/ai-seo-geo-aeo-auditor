@@ -1,19 +1,18 @@
 # AI SEO & GEO/AEO Auditor
 
-A self-hostable Next.js application that audits public websites for **Technical SEO**, **On-Page & E-E-A-T**, **Schema.org structured data**, and **GEO/AEO (Generative & Answer Engine Optimization)**.
+A self-hostable Next.js application (**live instance:** [seo.codewoxy.com](https://seo.codewoxy.com/)) that audits public websites for **Technical SEO**, **On-Page & E-E-A-T**, **Schema.org structured data**, and **GEO/AEO (Generative & Answer Engine Optimization)**.
 
-It combines headless Playwright rendering, zero-token deterministic checks, and a multi-agent OpenAI-compatible LLM pipeline with live Server-Sent Events (SSE) progress streaming and portable report exports.
+It combines headless Playwright rendering, plain HTTP GET raw-HTML inspection, zero-token deterministic checks, and a multi-agent OpenAI-compatible LLM pipeline with hard per-agent deadlines, reproducible base scoring, live Server-Sent Events (SSE) progress streaming, and portable report exports.
 
 ---
 
 ## Features
 
 - **Bring Your Own OpenAI-Compatible Model:** Configure any `/chat/completions` endpoint (OpenAI, Z.ai / GLM, OpenRouter, LiteLLM, Ollama, etc.), test connections live from the UI, and store API keys encrypted at rest with **AES-256-GCM**. Also supports **deterministic-only** audits without an LLM key.
-- **Headless Crawl + Telemetry:** Bounded BFS crawl using Playwright Chromium (up to 25 pages, 3 concurrent pages, 90 s crawl budget, `robots.txt` awareness) extracting metadata, headings, link graphs, image stats, JSON-LD blocks, and Core Web Vitals estimates.
-- **Zero-Token Deterministic Checks:** Detects duplicate titles/descriptions, cross-host or broken canonicals, broken internal links, redirect chains, non-200 sitemap URLs, orphan pages, thin content, missing `alt`/`lang`/`viewport`, generic anchors, and AI crawler `robots.txt` rules.
-- **Multi-Agent Analysis & Remediation:** Runs three specialist agents (`technical`, `onpage_eeat`, `schema_geo`) in parallel with bounded tool calls, followed by a synthesis & weighted scoring agent (`0.30 / 0.25 / 0.20 / 0.25`) with deterministic fallback scoring.
-- **Live SSE Streaming:** Real-time crawl and agent progress over `EventSource` with SQLite-backed `Last-Event-ID` replay, 15 s heartbeats, and mid-audit cancellation.
-- **Actionable Report Workspace & Exports:** Score ring with historical domain deltas, filterable issues with copyable code fixes, sortable page telemetry inspector, generated `llms.txt` / `robots.txt` / JSON-LD assets, and **Markdown / JSON / print-ready HTML (PDF)** downloads.
+- **Headless Crawl + Raw HTML Parity:** Bounded BFS crawl using Playwright Chromium (up to 25 pages, 3 concurrent pages, 90 s crawl budget) paired with concurrent plain HTTP GET inspection—auditing **Raw HTML vs Rendered DOM** side-by-side across `title`, `meta description`, `canonical`, `robots`, `og:image`/OG tags, Twitter cards, `h1`, JSON-LD, `lang`, and `viewport`, plus RFC 9309 `robots.txt` path gating and HTTP→HTTPS redirect checks.
+- **Reproducible Deterministic-Base Scoring:** Zero-token rule checks compute the authoritative category baseline (`duplicateTitles`, `canonicalMismatches`, `brokenInternalLinks`, `redirectChains`, `orphanPages`, `thinPages`, `rawVsRenderedMismatches`, AI/search `robots.txt` rules). LLM agents (`technical`, `onpage_eeat`, `schema_geo` in parallel, then `remediation_synthesizer`) run with configurable hard deadlines (`180 s` per agent, `120 s` synthesizer), bounded score adjustments (`±5`), fast deterministic fallback, and a full execution metadata header (`modelUsed`, agent statuses, tokens, duration, synthesis mode).
+- **Live SSE Streaming & Reload Resume:** Real-time crawl and agent progress over `EventSource` with SQLite-backed `Last-Event-ID` / `recentEvents` snapshot hydration on reload, 15 s heartbeats, and mid-audit cancellation.
+- **Actionable Report Workspace & Exports:** Score ring with historical domain deltas, filterable issues with copyable code fixes, side-by-side Raw HTML vs Rendered DOM page inspector, generated `llms.txt` (verified against crawled URLs) / `robots.txt` / JSON-LD assets, built-in `/llms.txt` (`text/plain`), `/sitemap.xml`, `/robots.txt`, and **Markdown / JSON / print-ready HTML (PDF)** downloads.
 
 ---
 
@@ -68,6 +67,7 @@ Open `http://127.0.0.1:3000` in your browser.
 | `npx -y tsx scripts/verify-security.ts` | Verify SSRF protection and AES-256-GCM crypto |
 | `npx -y tsx scripts/verify-db.ts` | Verify SQLite/Drizzle persistence helpers |
 | `npx -y tsx scripts/verify-qa.ts` | Run end-to-end API, tool, mock-LLM, and export QA checks (requires `npm run build` first) |
+| `npx -y tsx scripts/verify-regressions.ts` | Verify RFC 9309 `robots.txt`, raw HTML vs DOM parity, `±5` score reproducibility, and asset URL sanitization |
 
 ---
 
@@ -99,7 +99,7 @@ This repository includes a public **Model Context Protocol (MCP)** stdio server 
   ```
 - **MCP Server:** [`mcp/server.mjs`](./mcp/server.mjs) (package manifest [`mcp/package.json`](./mcp/package.json), example config [`mcp/mcp-config.example.json`](./mcp/mcp-config.example.json))
   - Exposes `auditor_health`, `run_seo_audit`, `get_audit_report`, `list_audits`, `export_audit_report`, and `cancel_audit`.
-  - Run locally with `node mcp/server.mjs` (or `npm run mcp`), or via npm once published:
+  - Connects to [`https://seo.codewoxy.com`](https://seo.codewoxy.com/) by default (override `SEO_AUDITOR_URL` to `http://127.0.0.1:3000` for a local/self-hosted instance):
     ```json
     {
       "mcpServers": {
@@ -107,7 +107,7 @@ This repository includes a public **Model Context Protocol (MCP)** stdio server 
           "command": "npx",
           "args": ["-y", "@codewoxy/seo-auditor-mcp"],
           "env": {
-            "SEO_AUDITOR_URL": "http://127.0.0.1:3000"
+            "SEO_AUDITOR_URL": "https://seo.codewoxy.com"
           }
         }
       }

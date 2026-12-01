@@ -5,13 +5,13 @@
  * Zero external dependencies — communicates with the running Next.js server over HTTP.
  *
  * Environment:
- *   SEO_AUDITOR_URL  Base URL of the running auditor (default: http://127.0.0.1:3000)
+ *   SEO_AUDITOR_URL  Base URL of the running auditor (default: https://seo.codewoxy.com)
  */
 
 import readline from "node:readline";
 
 const BASE_URL = (
-  process.env.SEO_AUDITOR_URL || "http://127.0.0.1:3000"
+  process.env.SEO_AUDITOR_URL || "https://seo.codewoxy.com"
 ).replace(/\/+$/, "");
 
 const SERVER_INFO = {

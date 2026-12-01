@@ -144,12 +144,17 @@ Validates `targetUrl` via `guardUrl()` before any database write or enqueue, cre
     "maxDepth": 3,
     "userAgentType": "desktop",
     "respectRobotsTxt": true
+  },
+  "timeouts": {
+    "agentTimeoutSec": 180,
+    "synthesizerTimeoutSec": 120
   }
 }
 ```
 
-- Supply **at most one** of `providerConfig` or `providerId`. If neither is supplied, the audit runs in **deterministic-only** mode.
+- Supply **at most one** of `providerConfig` or `providerId`. If neither is supplied, the server uses `DEFAULT_LLM_*` env configuration if set, or otherwise runs in **deterministic-only** mode.
 - `crawlOptions.maxPages` is clamped to `1..25` (default `10`); `maxDepth` is clamped to `1..5` (default `3`); `userAgentType` is `"desktop" | "mobile_bot" | "ai_bot"` (default `"desktop"`); `respectRobotsTxt` defaults to `true`.
+- `timeouts.agentTimeoutSec` is clamped to `30..300` (default `180`); `timeouts.synthesizerTimeoutSec` is clamped to `30..240` (default `120`).
 
 **Responses:**
 - `202 { "auditId": "...", "streamUrl": "/api/audits/{auditId}/stream" }`
@@ -167,7 +172,7 @@ Lists recent audits newest-first (without heavy `crawlTelemetry` or `report` blo
 
 ### `GET /api/audits/:id`
 
-Returns the full parsed audit payload plus the most recent earlier completed audit for the same domain (`previous`) so the UI can display score deltas.
+Returns the full parsed audit payload plus the most recent earlier completed audit for the same domain (`previous`) so the UI can display score deltas. When the audit is in progress (`queued`, `crawling`, or `analyzing`), also returns `recentEvents` (up to last 200 persisted events) and `latestEventId` for seamless reload resume without resetting to `0%`. Completed reports include `report.executionMeta` (`modelUsed`, `synthesisMode`, `synthesisReason`, `totalTokens`, `durationMs`, and per-agent `agentStatuses`).
 
 **Response `200`:**
 
@@ -188,7 +193,16 @@ Returns the full parsed audit payload plus the most recent earlier completed aud
     "totalTokens": 12450,
     "durationMs": 18400,
     "crawlTelemetry": { ... },
-    "report": { ... },
+    "report": {
+      "executionMeta": {
+        "modelUsed": "gpt-4o-mini",
+        "synthesisMode": "llm",
+        "synthesisReason": null,
+        "totalTokens": 12450,
+        "durationMs": 18400,
+        "agentStatuses": { ... }
+      }
+    },
     "errorMessage": null,
     "createdAt": "...",
     "completedAt": "..."
@@ -198,7 +212,9 @@ Returns the full parsed audit payload plus the most recent earlier completed aud
     "overallScore": 72,
     "categoryScores": { ... },
     "createdAt": "..."
-  }
+  },
+  "recentEvents": [],
+  "latestEventId": 0
 }
 ```
 
@@ -239,7 +255,7 @@ Server-Sent Events endpoint (`Content-Type: text/event-stream; charset=utf-8`, `
 
 ---
 
-## Report Export
+## Report Export & Machine Manifests
 
 ### `GET /api/audits/:id/export?format=markdown|json|html`
 
@@ -248,3 +264,8 @@ Downloads the completed audit report (`Content-Disposition: attachment; filename
 - `409 { "error": "Audit not completed", "code": "bad_request" }` if `status !== "completed"`.
 - `400` if `format` is not one of `markdown`, `json`, or `html`.
 - `404` if audit does not exist.
+
+### `GET /llms.txt`, `GET /sitemap.xml`, `GET /robots.txt`
+
+- `GET /llms.txt`: Serves a plain-text (`Content-Type: text/plain; charset=utf-8`) llmstxt.org v2.1 manifest describing the hosted/self-hosted auditor instance (e.g., `https://seo.codewoxy.com/llms.txt`).
+- `GET /sitemap.xml` & `GET /robots.txt`: Generated from `src/app/sitemap.ts` and `src/app/robots.ts` using `NEXT_PUBLIC_SITE_URL`.

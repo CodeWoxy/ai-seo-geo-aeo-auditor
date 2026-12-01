@@ -1,8 +1,10 @@
 # @codewoxy/seo-auditor-mcp
 
-Zero-dependency Model Context Protocol (MCP) stdio server for the [AI SEO & GEO/AEO Auditor](https://github.com/CodeWoxy/ai-seo-geo-aeo-auditor).
+Zero-dependency Model Context Protocol (MCP) stdio server for the [AI SEO & GEO/AEO Auditor](https://seo.codewoxy.com/) ([GitHub](https://github.com/CodeWoxy/ai-seo-geo-aeo-auditor)).
 
 ## Usage via `npx`
+
+By default, the MCP server targets the hosted instance at `https://seo.codewoxy.com`. Set `SEO_AUDITOR_URL` to point at a self-hosted or local (`http://127.0.0.1:3000`) server instead.
 
 ```json
 {
@@ -11,7 +13,7 @@ Zero-dependency Model Context Protocol (MCP) stdio server for the [AI SEO & GEO/
       "command": "npx",
       "args": ["-y", "@codewoxy/seo-auditor-mcp"],
       "env": {
-        "SEO_AUDITOR_URL": "http://127.0.0.1:3000"
+        "SEO_AUDITOR_URL": "https://seo.codewoxy.com"
       }
     }
   }

@@ -1,8 +1,8 @@
 # AI SEO & GEO/AEO Auditor — Documentation
 
-A self-hostable Next.js web application that audits public websites for **Technical SEO**, **On-Page & E-E-A-T**, **Schema.org**, and **GEO/AEO (Generative & Answer Engine Optimization)**.
+A self-hostable Next.js web application (**hosted instance:** [seo.codewoxy.com](https://seo.codewoxy.com/)) that audits public websites for **Technical SEO**, **On-Page & E-E-A-T**, **Schema.org**, and **GEO/AEO (Generative & Answer Engine Optimization)**.
 
-It combines headless Playwright rendering, zero-token deterministic rule checks, and a 4-agent OpenAI-compatible LLM pipeline with live Server-Sent Events (SSE) progress streaming and multi-format exports (Markdown, JSON, and print-ready HTML/PDF).
+It combines headless Playwright rendering, concurrent plain HTTP GET raw-HTML inspection, zero-token deterministic rule checks, and a 4-agent OpenAI-compatible LLM pipeline with hard deadlines, reproducible deterministic-base scoring, live Server-Sent Events (SSE) progress streaming, and multi-format exports (Markdown, JSON, and print-ready HTML/PDF).
 
 ---
 
@@ -20,9 +20,9 @@ It combines headless Playwright rendering, zero-token deterministic rule checks,
 ## Key Capabilities
 
 - **Browser-Configurable LLM Providers**: Connect any OpenAI-compatible `/chat/completions` endpoint (OpenAI, Z.ai / GLM, OpenRouter, LiteLLM, Ollama, etc.), test live from the UI, and store API keys encrypted at rest with AES-256-GCM. Supports **deterministic-only** runs without an LLM key.
-- **Bounded Headless Crawl**: Shared Chromium instance with resource blocking (`image`, `media`, `font` aborted during page crawl), sitemap seeding, 3 concurrent pages, 20 s per-page timeout, 90 s crawl budget, and a 1–25 page cap.
-- **Zero-Token Deterministic Rules**: Exact duplicate titles/descriptions, canonical target verification, broken internal links, redirect chains, sitemap non-200 URLs, orphan pages, thin content, missing `alt`/`lang`/`viewport`, generic anchor text, and AI bot `robots.txt` rules.
-- **Skill-Driven Multi-Agent Analysis**: Three parallel specialist agents (`technical`, `onpage_eeat`, `schema_geo`) with a bounded tool loop (max 3 rounds / 6 calls), followed by a `remediation_synthesizer` agent and deterministic fallback scoring.
+- **Bounded Headless Crawl + Raw HTML Parity**: Shared Chromium instance with resource blocking (`image`, `media`, `font` aborted during page crawl), concurrent raw HTTP GET HTML extraction, sitemap seeding, RFC 9309 `robots.txt` path gating, 3 concurrent pages, 20 s per-page timeout, 90 s crawl budget, and a 1–25 page cap.
+- **Zero-Token Deterministic Rules & Baseline Scoring**: Duplicate titles/descriptions, Raw HTML vs Rendered DOM mismatch detection across 10 crawler-facing fields, HTTP→HTTPS redirect check, canonical verification, broken internal links, redirect chains, sitemap non-200 URLs, orphan pages, thin content, missing `alt`/`lang`/`viewport`, generic anchor text, and AI bot `robots.txt` rules.
+- **Skill-Driven Multi-Agent Analysis**: Three parallel specialist agents (`technical`, `onpage_eeat`, `schema_geo`) with a bounded tool loop and hard deadlines (default `180 s`), followed by `remediation_synthesizer` (default `120 s` deadline) with fast deterministic fallback and bounded (`±5`) score anchoring.
 - **Live SSE Streaming & Reconnect**: Reconnectable `EventSource` stream backed by SQLite `audit_events` (`Last-Event-ID` replay) and 15 s heartbeats.
 - **Actionable Exports**: Copyable code fixes, generated `llms.txt` (llmstxt.org v2.1), `robots.txt` snippets, JSON-LD blocks, historical score deltas per domain, and deterministic Markdown / JSON / HTML-PDF exports.
 
@@ -66,6 +66,7 @@ Open `http://127.0.0.1:3000` in your browser.
 | `npx -y tsx scripts/verify-security.ts` | Run SSRF guard & AES-256-GCM crypto verification |
 | `npx -y tsx scripts/verify-db.ts` | Run SQLite & Drizzle persistence verification |
 | `npx -y tsx scripts/verify-qa.ts` | Run full end-to-end API, tool, mock-LLM, and exporter QA suite (after `npm run build`) |
+| `npx -y tsx scripts/verify-regressions.ts` | Run RFC 9309 `robots.txt`, raw HTML vs DOM parity, reproducibility, and asset URL regression checks |
 
 ---
 
