@@ -9,7 +9,9 @@ ENV NEXT_TELEMETRY_DISABLED=1
 COPY package.json package-lock.json ./
 RUN npm ci --include=dev
 
-# 2) Copy source & build production Next.js app
+# 2) Copy source & build production Next.js app (consume NEXT_PUBLIC_SITE_URL for canonical/og:image)
+ARG NEXT_PUBLIC_SITE_URL=http://127.0.0.1:3000
+ENV NEXT_PUBLIC_SITE_URL=${NEXT_PUBLIC_SITE_URL}
 COPY . .
 RUN mkdir -p /app/data && npm run build
 

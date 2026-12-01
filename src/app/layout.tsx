@@ -80,12 +80,22 @@ export const metadata: Metadata = {
     title: "AI SEO & GEO/AEO Auditor | CodeWoxy",
     description:
       "Deterministic crawl telemetry and multi-agent SEO, GEO, and AEO diagnostics with copy-ready fixes, llms.txt, and JSON-LD generation.",
+    images: [
+      {
+        url: "/og-image.png",
+        width: 1200,
+        height: 630,
+        type: "image/png",
+        alt: "AI SEO & GEO/AEO Auditor — Search & AI Answer Engine Diagnostics by CodeWoxy",
+      },
+    ],
   },
   twitter: {
     card: "summary_large_image",
     title: "AI SEO & GEO/AEO Auditor | CodeWoxy",
     description:
       "Deterministic + multi-agent technical SEO, GEO, and AEO audits built by Mirza Amin at CodeWoxy.",
+    images: ["/og-image.png"],
   },
   other: {
     company: "CodeWoxy",
@@ -99,6 +109,7 @@ const appJsonLd = {
   applicationCategory: "DeveloperApplication",
   operatingSystem: "Cross-platform",
   url: siteUrl.origin,
+  image: `${siteUrl.origin}/og-image.png`,
   description:
     "Self-hostable technical SEO, On-Page, E-E-A-T, Schema.org, and GEO/AEO website auditor.",
   author: {
